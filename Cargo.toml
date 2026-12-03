@@ -1,6 +1,6 @@
 [package]
 name = "portix-kubernetes"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Kubernetes for Portix: pods and their logs, read-only, from your kubeconfig."
 publish = false
@@ -9,7 +9,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-portix-extension = { git = "https://github.com/chimeramutate/portix-extension", rev = "298777869e638d317b08a8d797e0fe7d7c433a6a", default-features = false, features = ["guest"] }
+portix-extension = { git = "https://github.com/chimeramutate/portix-extension", rev = "74aae93b3dd10cd9d46ddc4eb40baa2d93d45923", default-features = false, features = ["guest"] }
 serde_json = "1"
 
 [profile.release]

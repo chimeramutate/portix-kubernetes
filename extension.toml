@@ -1,6 +1,6 @@
 id = "kubernetes"
 name = "Kubernetes"
-version = "0.1.0"
+version = "0.1.1"
 schema_version = 1
 authors = ["Portix"]
 description = "Pods and their logs from the clusters in your kubeconfig, through your own kubectl. Read-only: it may only run kubectl commands that read."
@@ -8,6 +8,7 @@ repository = "https://github.com/chimeramutate/portix-kubernetes"
 
 [views.pods]
 label = "Kubernetes"
+icon = "icons/kubernetes.svg"
 
 # Each kubectl command this extension may run, exactly: all of them read,
 # none can change a cluster.
