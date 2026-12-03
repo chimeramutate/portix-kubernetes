@@ -1,0 +1,37 @@
+id = "kubernetes"
+name = "Kubernetes"
+version = "0.1.0"
+schema_version = 1
+authors = ["Portix"]
+description = "Pods and their logs from the clusters in your kubeconfig, through your own kubectl. Read-only: it may only run kubectl commands that read."
+repository = "https://github.com/chimeramutate/portix-kubernetes"
+
+[views.pods]
+label = "Kubernetes"
+
+# Each kubectl command this extension may run, exactly: all of them read,
+# none can change a cluster.
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["config", "get-contexts", "-o", "name"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["config", "current-context"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "get", "namespaces", "-o", "json"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "get", "pods", "-o", "json"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--tail", "500"]
