@@ -7,6 +7,50 @@
 
 mod pods;
 
+/// What kubectl said went wrong, short enough to read: its own message,
+/// without the client library's log lines (`E1203 23:14:24.204709 …
+/// memcache.go:265] …`), which repeat the same error several times.
+pub(crate) fn short_error(stderr: &str) -> String {
+    let is_log = |l: &str| {
+        let b = l.as_bytes();
+        b.len() > 5 && b"IWEF".contains(&b[0]) && b[1..5].iter().all(u8::is_ascii_digit) && b[5] == b' '
+    };
+    let mut kept: Vec<&str> = Vec::new();
+    for line in stderr.lines().map(str::trim).filter(|l| !l.is_empty() && !is_log(l)) {
+        if !kept.contains(&line) {
+            kept.push(line);
+        }
+    }
+    // Only log lines: the last one still says what failed.
+    let text = if kept.is_empty() { stderr.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or("kubectl failed").to_owned() } else { kept.join(" ") };
+    let mut short: String = text.chars().take(400).collect();
+    if short.len() < text.len() {
+        short.push('…');
+    }
+    short
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_error;
+
+    #[test]
+    fn keeps_kubectls_message_without_log_lines() {
+        let stderr = "E1203 23:14:24.204709   47505 memcache.go:265] \"Unhandled Error\" err=\"couldn't get current server API group list\"\n\
+E1203 23:14:24.205256   47505 memcache.go:265] \"Unhandled Error\" err=\"couldn't get current server API group list\"\n\
+The connection to the server 127.0.0.1:36195 was refused - did you specify the right host or port?\n";
+        assert_eq!(short_error(stderr), "The connection to the server 127.0.0.1:36195 was refused - did you specify the right host or port?");
+    }
+
+    #[test]
+    fn only_log_lines_keeps_the_last_and_long_text_is_cut() {
+        assert_eq!(short_error("E1203 23:14:24.1 1 x.go:1] a\nE1203 23:14:24.2 1 x.go:1] b\n"), "E1203 23:14:24.2 1 x.go:1] b");
+        assert_eq!(short_error("error: same\nerror: same\n"), "error: same");
+        assert!(short_error(&"x".repeat(1000)).ends_with('…'));
+        assert_eq!(short_error(""), "kubectl failed");
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 mod extension {
     use std::cell::RefCell;
@@ -23,7 +67,7 @@ mod extension {
     /// Runs kubectl; its output, or what it said went wrong.
     fn kubectl(args: &[&str]) -> Result<String, String> {
         let out = process::run("kubectl", &args.iter().map(|a| a.to_string()).collect::<Vec<_>>())?;
-        if out.status == 0 { Ok(out.stdout) } else { Err(out.stderr.trim().to_owned()) }
+        if out.status == 0 { Ok(out.stdout) } else { Err(crate::short_error(&out.stderr)) }
     }
 
     pub struct Context {
