@@ -1,17 +1,23 @@
 id = "kubernetes"
 name = "Kubernetes"
-version = "0.1.2"
+version = "0.1.3"
 schema_version = 1
 authors = ["Portix"]
-description = "Pods and their logs from the clusters in your kubeconfig, through your own kubectl. Read-only: it may only run kubectl commands that read."
+description = "Pods and their logs from your clusters: your kubeconfig, kubeconfig files, the SSH servers you allow in their Portix profile, or a Rancher login. Read-only on your clusters: it runs only kubectl commands that read, plus the Rancher login."
 repository = "https://github.com/chimeramutate/portix-kubernetes"
 
 [views.pods]
 label = "Kubernetes"
 icon = "icons/kubernetes.svg"
 
+# Remembers what you add: kubeconfig file paths, and after a
+# Rancher login a private kubeconfig per cluster (readable by you only).
+[[capabilities]]
+kind = "storage"
+
 # Each kubectl command this extension may run, exactly: all of them read,
-# none can change a cluster.
+# none can change a cluster. Each one also runs with `--kubeconfig <file>`
+# for a context from a kubeconfig file you added.
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
@@ -35,4 +41,180 @@ args = ["--context", "*", "--namespace", "*", "get", "pods", "-o", "json"]
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
-args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--tail", "500"]
+args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--tail", "2000"]
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since", "*", "--tail", "2000"]
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since-time", "*", "--tail", "2000"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "config", "get-contexts", "-o", "name"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "config", "current-context"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "get", "namespaces", "-o", "json"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "get", "pods", "-o", "json"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--tail", "2000"]
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since", "*", "--tail", "2000"]
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since-time", "*", "--tail", "2000"]
+
+# Every pod of a namespace at once: the selector matches any pod (none
+# has the label portix-any=x), and each line names its pod and container.
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--tail", "2000"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--since", "*", "--tail", "2000"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--since-time", "*", "--tail", "2000"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--tail", "2000"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--since", "*", "--tail", "2000"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--since-time", "*", "--tail", "2000"]
+
+# Connecting: kubectl is there, and the cluster answers within 10 s.
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["version", "--client", "-o", "json"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "version", "-o", "json", "--request-timeout=10s"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "version", "-o", "json", "--request-timeout=10s"]
+
+# Rancher login: lists the clusters the token may see, through Rancher's API.
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "get", "--raw", "/v3/clusters"]
+
+# Rancher: log in with a local user (the name and password go in a private
+# file, never on the command line), and log out when the connection is removed.
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "create", "--raw", "/v3-public/localProviders/local?action=login", "-f", "*"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "create", "--raw", "/v3/tokens?action=logout", "-f", "*"]
+
+# The same reading commands on a server whose SSH profile allows this
+# extension, over Portix's own SSH: Portix quotes each argument for the
+# server's shell. `echo portix-connected` only checks the server answers.
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "echo"
+args = ["portix-connected"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["version", "--client", "-o", "json"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "version", "-o", "json", "--request-timeout=10s"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["config", "get-contexts", "-o", "name"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["config", "current-context"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "get", "namespaces", "-o", "json"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "get", "pods", "-o", "json"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--tail", "2000"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since", "*", "--tail", "2000"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since-time", "*", "--tail", "2000"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--tail", "2000"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--since", "*", "--tail", "2000"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--since-time", "*", "--tail", "2000"]
