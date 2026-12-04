@@ -1,21 +1,7 @@
-//! Where contexts come from besides the default kubeconfig: kubectl on a
-//! server reached with the system's `ssh`, and clusters behind a Rancher
-//! login. Plain functions, tested natively.
+//! Clusters behind a Rancher login: its address, the login, and a
+//! kubeconfig for each cluster. Plain functions, tested natively.
 
 use serde_json::Value;
-
-/// What Portix's `?` pattern accepts, so the extension can say why before
-/// trying: one plain word, not an option. Over ssh, every argument reaches
-/// the server's shell, so nothing else is sent.
-pub fn safe_word(a: &str) -> bool {
-    !a.is_empty() && a.len() <= 253 && !a.starts_with('-') && a.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | ':' | '@' | '/' | '='))
-}
-
-/// `ssh` runs without asking anything (keys and ssh-agent only), gives up
-/// after 10 s, and runs kubectl with `args` on `host`.
-pub fn ssh_args(host: &str, args: &[&str]) -> Vec<String> {
-    ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, "--", "kubectl"].iter().chain(args).map(|a| a.to_string()).collect()
-}
 
 /// `https://host[:port]`, without a trailing slash: where Rancher answers.
 pub fn rancher_url(input: &str) -> Result<String, String> {
@@ -107,15 +93,6 @@ pub fn file_name(cluster_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_plain_words_go_over_ssh() {
-        assert!(safe_word("kind-rancher-cluster") && safe_word("deploy@web-1") && safe_word("arn:aws:eks:eu-west-1:1:cluster/prod"));
-        for bad in ["-oProxyCommand=sh", "a;b", "$(id)", "a b", "`x`", "a'b", ""] {
-            assert!(!safe_word(bad), "{bad:?}");
-        }
-        assert_eq!(ssh_args("myserver", &["config", "current-context"]), ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "myserver", "--", "kubectl", "config", "current-context"]);
-    }
 
     #[test]
     fn rancher_address_and_token_are_checked() {

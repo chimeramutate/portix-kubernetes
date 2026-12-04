@@ -3,7 +3,7 @@ name = "Kubernetes"
 version = "0.1.3"
 schema_version = 1
 authors = ["Portix"]
-description = "Pods and their logs from your clusters: your kubeconfig, kubeconfig files, a server over SSH or a Rancher login. Read-only on your clusters: it runs only kubectl commands that read, plus the Rancher login."
+description = "Pods and their logs from your clusters: your kubeconfig, kubeconfig files, a server over SSH (password or key) or a Rancher login. Read-only on your clusters: it runs only kubectl commands that read, plus the Rancher login."
 repository = "https://github.com/chimeramutate/portix-kubernetes"
 
 [views.pods]
@@ -102,39 +102,40 @@ kind = "process:exec"
 command = "kubectl"
 args = ["--kubeconfig", "*", "create", "--raw", "/v3/tokens?action=logout", "-f", "*"]
 
-# The same reading commands on a server you add, through your own ssh: keys
-# and ssh-agent only (BatchMode), each word a plain one (`?`), so nothing but
-# these kubectl commands can run there.
+# The same reading commands on a server you add, over Portix's own SSH:
+# Portix quotes each argument for the server's shell.
 
 [[capabilities]]
-kind = "process:exec"
-command = "ssh"
-args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "?", "--", "kubectl", "config", "get-contexts", "-o", "name"]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["config", "get-contexts", "-o", "name"]
 
 [[capabilities]]
-kind = "process:exec"
-command = "ssh"
-args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "?", "--", "kubectl", "config", "current-context"]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["config", "current-context"]
 
 [[capabilities]]
-kind = "process:exec"
-command = "ssh"
-args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "?", "--", "kubectl", "--context", "?", "get", "namespaces", "-o", "json"]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "get", "namespaces", "-o", "json"]
 
 [[capabilities]]
-kind = "process:exec"
-command = "ssh"
-args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "?", "--", "kubectl", "--context", "?", "--namespace", "?", "get", "pods", "-o", "json"]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "get", "pods", "-o", "json"]
 
 [[capabilities]]
-kind = "process:exec"
-command = "ssh"
-args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "?", "--", "kubectl", "--context", "?", "--namespace", "?", "logs", "?", "--container", "?", "--timestamps", "--tail", "2000"]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--tail", "2000"]
+
 [[capabilities]]
-kind = "process:exec"
-command = "ssh"
-args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "?", "--", "kubectl", "--context", "?", "--namespace", "?", "logs", "?", "--container", "?", "--timestamps", "--since", "?", "--tail", "2000"]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since", "*", "--tail", "2000"]
+
 [[capabilities]]
-kind = "process:exec"
-command = "ssh"
-args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "?", "--", "kubectl", "--context", "?", "--namespace", "?", "logs", "?", "--container", "?", "--timestamps", "--since-time", "?", "--tail", "2000"]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since-time", "*", "--tail", "2000"]

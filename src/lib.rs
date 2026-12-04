@@ -59,7 +59,8 @@ The connection to the server 127.0.0.1:36195 was refused - did you specify the r
 mod extension {
     use std::cell::RefCell;
 
-    use portix_extension::guest::portix::extension::{files as private_files, process, storage};
+    use portix_extension::guest::portix::extension::ssh::Server;
+    use portix_extension::guest::portix::extension::{files as private_files, process, secrets, ssh, storage};
     use portix_extension::guest::{Guest, export_extension};
     use portix_extension::ui::{Field, Node, Row, Status, TextStyle};
 
@@ -68,14 +69,14 @@ mod extension {
     use crate::{files, logs, sources};
 
     /// Where a context lives, and so how kubectl is run for it.
-    #[derive(Clone, PartialEq)]
+    #[derive(Clone)]
     enum Source {
         /// `~/.kube/config` (or $KUBECONFIG) on this computer.
         Default,
         /// A kubeconfig file: `kubectl --kubeconfig <file>`, also the ones a Rancher login wrote.
         File(String),
-        /// kubectl on a server, through the system's ssh.
-        Ssh(String),
+        /// kubectl on a server, over Portix's SSH.
+        Ssh(Server),
     }
 
     /// Runs kubectl for `source`; its output, or what went wrong.
@@ -83,15 +84,8 @@ mod extension {
         let (command, all): (&str, Vec<String>) = match source {
             Source::Default => ("kubectl", args.iter().map(|a| a.to_string()).collect()),
             Source::File(f) => ("kubectl", ["--kubeconfig", f.as_str()].iter().chain(args).map(|a| a.to_string()).collect()),
-            Source::Ssh(host) => {
-                // Every word reaches the server's shell: names must be plain words.
-                // The fixed flags (`-o`, `--context`) are the manifest's own; Portix
-                // checks the names again against its `?` patterns.
-                if let Some(bad) = args.iter().find(|a| !a.starts_with('-') && !sources::safe_word(a)) {
-                    return Err(format!("\"{bad}\" cannot be sent over SSH safely."));
-                }
-                ("ssh", sources::ssh_args(host, args))
-            }
+            // Portix quotes each argument for the server's shell.
+            Source::Ssh(server) => return ssh::run(server, "kubectl", &args.iter().map(|a| a.to_string()).collect::<Vec<_>>()),
         };
         let out = process::run(command, &all)?;
         if out.status == 0 { Ok(out.stdout) } else { Err(crate::short_error(&out.stderr)) }
@@ -101,7 +95,13 @@ mod extension {
     fn sources_of(profile: &Profile) -> Vec<Source> {
         match profile.kind {
             Kind::File => vec![Source::File(profile.target.clone())],
-            Kind::Ssh => vec![Source::Ssh(profile.target.clone())],
+            Kind::Ssh => vec![Source::Ssh(Server {
+                host: profile.target.clone(),
+                port: if profile.port == 0 { 22 } else { profile.port },
+                user: profile.user.clone(),
+                password_secret: (!profile.secret.is_empty()).then(|| profile.secret.clone()),
+                key_file: (!profile.key.is_empty()).then(|| profile.key.clone()),
+            })],
             Kind::Rancher => profile.files.iter().map(|f| Source::File(f.clone())).collect(),
         }
     }
@@ -304,14 +304,30 @@ mod extension {
             let profile = match kind {
                 Kind::File => {
                     let Some(path) = self.form.as_ref().and_then(|f| f.file.clone()) else { return self.notice = Some("Choose the kubeconfig file first.".into()) };
-                    Profile { name, kind, target: path, files: vec![], user: String::new() }
+                    Profile { name, kind, target: path, ..Profile::default() }
                 }
                 Kind::Ssh => {
-                    let host = field(form, "host");
-                    if !sources::safe_word(&host) {
-                        return self.notice = Some("Type a host from ~/.ssh/config, or user@host. It cannot start with - or hold spaces.".into());
+                    let (host, user) = (field(form, "host"), field(form, "user"));
+                    let plain = |s: &str| !s.is_empty() && !s.starts_with('-') && !s.contains(char::is_whitespace);
+                    if !plain(&host) || !plain(&user) {
+                        return self.notice = Some("Type the server's address and user name. Neither can start with - or hold spaces.".into());
                     }
-                    Profile { name, kind, target: host, files: vec![], user: String::new() }
+                    let port = match profiles::port(&field(form, "port")) {
+                        Ok(p) => p,
+                        Err(e) => return self.notice = Some(e),
+                    };
+                    let key = self.form.as_ref().and_then(|f| f.file.clone()).unwrap_or_default();
+                    let password = password(form);
+                    if password.is_empty() && key.is_empty() {
+                        return self.notice = Some("Type the password, or choose a key file.".into());
+                    }
+                    let secret = if password.is_empty() { String::new() } else { profiles::secret_name(&name) };
+                    if !secret.is_empty() {
+                        if let Err(e) = secrets::set(&secret, &password) {
+                            return self.notice = Some(format!("Could not keep the password: {e}"));
+                        }
+                    }
+                    Profile { name, kind, target: host, user, port, key, secret, ..Profile::default() }
                 }
                 Kind::Rancher => match rancher_login(&name, &field(form, "url"), &field(form, "user"), &password(form)) {
                     Ok(p) => p,
@@ -319,13 +335,17 @@ mod extension {
                 },
             };
             let found: Result<usize, String> = sources_of(&profile).iter().try_fold(0, |n, s| contexts_of(s).map(|c| n + c.len()));
-            match found {
-                Ok(0) => return self.notice = Some("kubectl found no contexts there.".into()),
-                Ok(_) => {}
-                Err(e) => {
-                    let hint = if kind == Kind::Ssh { " Portix uses your ssh keys and ssh-agent only; check that ssh to this host works in a terminal without a password." } else { "" };
-                    return self.notice = Some(format!("Could not connect: {e}{hint}"));
+            let failed = match found {
+                Ok(0) => Some("kubectl found no contexts there.".to_owned()),
+                Ok(_) => None,
+                Err(e) => Some(format!("Could not connect: {e}")),
+            };
+            if let Some(e) = failed {
+                // Nothing of a connection that is not saved stays behind.
+                if !profile.secret.is_empty() {
+                    let _ = secrets::remove(&profile.secret);
                 }
+                return self.notice = Some(e);
             }
             let mut all = self.profiles.clone();
             all.push(profile);
@@ -338,9 +358,23 @@ mod extension {
             self.open_profile(&name);
         }
 
-        /// A new token for the Rancher connection on screen, from the password typed again.
+        /// The password typed again: a new Rancher token, or the SSH password replaced.
         fn relogin(&mut self, form: &str) {
             let Some(old) = self.profile.as_ref().and_then(|n| self.profiles.iter().find(|p| &p.name == n)).cloned() else { return };
+            if old.kind == Kind::Ssh {
+                let secret = profiles::secret_name(&old.name);
+                if let Err(e) = secrets::set(&secret, &password(form)) {
+                    return self.notice = Some(format!("Could not keep the password: {e}"));
+                }
+                if old.secret != secret {
+                    let all: Vec<Profile> = self.profiles.iter().map(|p| if p.name == old.name { Profile { secret: secret.clone(), ..p.clone() } } else { p.clone() }).collect();
+                    if let Err(e) = save(&all) {
+                        return self.notice = Some(format!("Could not save the password: {e}"));
+                    }
+                    self.profiles = all;
+                }
+                return self.open_profile(&old.name);
+            }
             match rancher_login(&old.name, &old.target, &old.user, &password(form)) {
                 Ok(new) => {
                     let all: Vec<Profile> = self.profiles.iter().map(|p| if p.name == old.name { new.clone() } else { p.clone() }).collect();
@@ -364,6 +398,9 @@ mod extension {
                 return self.notice = Some(format!("Could not remove {name}: {e}"));
             }
             rancher_logout(&gone);
+            if !gone.secret.is_empty() {
+                let _ = secrets::remove(&gone.secret);
+            }
             for f in &gone.files {
                 let _ = private_files::remove(files::short(f));
             }
@@ -430,10 +467,20 @@ mod extension {
                     parts.push(Node::Form { id: "new-file".into(), fields: vec![name], submit: "Save".into() });
                 }
                 Kind::Ssh => {
-                    parts.push(Node::text("Runs kubectl on the server with your computer's ssh: your keys, ssh-agent and ~/.ssh/config.", TextStyle::Muted));
+                    parts.push(Node::text("Runs kubectl on the server over Portix's SSH. The password goes in the system keychain; or choose a key file instead.", TextStyle::Muted));
+                    parts.push(Node::row(vec![
+                        Node::File { id: "pick-file".into(), label: "Key file…".into() },
+                        Node::text(form.file.as_deref().map_or("No key file: password login".to_owned(), |f| files::short(f).to_owned()), TextStyle::Mono),
+                    ]));
                     parts.push(Node::Form {
                         id: "new-ssh".into(),
-                        fields: vec![name, Field { name: "host".into(), label: "SSH host".into(), placeholder: "alias or user@host".into(), secret: false }],
+                        fields: vec![
+                            name,
+                            Field { name: "host".into(), label: "Server address".into(), placeholder: "10.0.0.5".into(), secret: false },
+                            Field { name: "port".into(), label: "Port".into(), placeholder: "22".into(), secret: false },
+                            Field { name: "user".into(), label: "User".into(), placeholder: "root".into(), secret: false },
+                            Field { name: "password".into(), label: "Password".into(), placeholder: String::new(), secret: true },
+                        ],
                         submit: "Save".into(),
                     });
                 }
@@ -475,8 +522,11 @@ mod extension {
             }
             parts.push(Node::row(head));
             if let Some(e) = &self.error {
-                let rancher = self.profiles.iter().any(|p| p.name == name && p.kind == Kind::Rancher);
-                if rancher && sources::expired(e) {
+                let kind = self.profiles.iter().find(|p| p.name == name).map(|p| p.kind);
+                if kind == Some(Kind::Ssh) {
+                    parts.push(Node::Empty { title: format!("Cannot connect to {name}"), text: format!("{e} If the password changed, type the new one.") });
+                    parts.push(Node::Form { id: "relogin".into(), fields: vec![Field { name: "password".into(), label: "Password".into(), placeholder: String::new(), secret: true }], submit: "Save password".into() });
+                } else if kind == Some(Kind::Rancher) && sources::expired(e) {
                     parts.push(Node::Empty { title: "The Rancher login has expired".into(), text: "Type the password again to get a new token.".into() });
                     parts.push(Node::Form { id: "relogin".into(), fields: vec![Field { name: "password".into(), label: "Password".into(), placeholder: String::new(), secret: true }], submit: "Log in again".into() });
                 } else {
@@ -551,7 +601,7 @@ mod extension {
             let file = sources::file_name(&format!("{name}-{}", c.id));
             written.push(private_files::write(&file, &sources::kubeconfig(&server, &c.name, &token)).map_err(keep)?);
         }
-        Ok(Profile { name: name.to_owned(), kind: Kind::Rancher, target: url, files: written, user: user.to_owned() })
+        Ok(Profile { name: name.to_owned(), kind: Kind::Rancher, target: url, files: written, user: user.to_owned(), ..Profile::default() })
     }
 
     /// Ends a Rancher login's token on the server, before its files go.
@@ -597,6 +647,10 @@ mod extension {
                     "cancel" => s.form = None,
                     "kind" => {
                         if let (Some(f), Some(k)) = (&mut s.form, Kind::from_label(&value)) {
+                            // A kubeconfig file is not a key file.
+                            if f.kind != k {
+                                f.file = None;
+                            }
                             f.kind = k;
                         }
                     }
