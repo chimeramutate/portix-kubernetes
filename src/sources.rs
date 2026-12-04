@@ -4,10 +4,6 @@
 
 use serde_json::Value;
 
-/// The storage keys.
-pub const SSH_KEY: &str = "ssh-servers";
-pub const RANCHER_KEY: &str = "rancher-files";
-
 /// What Portix's `?` pattern accepts, so the extension can say why before
 /// trying: one plain word, not an option. Over ssh, every argument reaches
 /// the server's shell, so nothing else is sent.
@@ -19,13 +15,6 @@ pub fn safe_word(a: &str) -> bool {
 /// after 10 s, and runs kubectl with `args` on `host`.
 pub fn ssh_args(host: &str, args: &[&str]) -> Vec<String> {
     ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, "--", "kubectl"].iter().chain(args).map(|a| a.to_string()).collect()
-}
-
-/// How a server reads on screen: an alias from ~/.ssh/config as it is, but
-/// never a user name or an address, which anyone looking could read.
-pub fn ssh_label(host: &str, index: usize) -> String {
-    let address = host.contains('@') || host.contains(':') || host.chars().all(|c| c.is_ascii_digit() || c == '.') || host.contains('.');
-    if address { format!("SSH server {}", index + 1) } else { host.to_owned() }
 }
 
 /// `https://host[:port]`, without a trailing slash: where Rancher answers.
@@ -95,14 +84,6 @@ mod tests {
             assert!(!safe_word(bad), "{bad:?}");
         }
         assert_eq!(ssh_args("myserver", &["config", "current-context"]), ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "myserver", "--", "kubectl", "config", "current-context"]);
-    }
-
-    #[test]
-    fn servers_never_show_a_user_or_an_address() {
-        assert_eq!(ssh_label("prod-bastion", 0), "prod-bastion");
-        assert_eq!(ssh_label("deploy@prod-bastion", 0), "SSH server 1");
-        assert_eq!(ssh_label("10.0.0.5", 1), "SSH server 2");
-        assert_eq!(ssh_label("web.example.com", 2), "SSH server 3");
     }
 
     #[test]
