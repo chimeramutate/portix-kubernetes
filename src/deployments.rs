@@ -131,10 +131,11 @@ pub struct Route {
     pub what: String,
     /// ClusterIP, NodePort, LoadBalancer, or the host for an ingress.
     pub kind: String,
-    /// The cluster IP, the load balancer's address, or `https://host/path`.
+    /// The cluster IP or the load balancer's address, or `https://host/path`.
     pub address: String,
-    /// `80 → 8080/TCP`, with `node 30080` for a NodePort.
-    pub ports: String,
+    /// One per port: (`10.0.0.5:80`, where it goes `8080/TCP`, its node port).
+    /// An ingress has one: (its URL, `service:port`, nothing).
+    pub ports: Vec<(String, String, String)>,
 }
 
 /// The Services (a ServiceList body) that select pods with `labels`, and
@@ -152,19 +153,17 @@ pub fn routes(labels: &[(String, String)], services: &str, ingresses: &str) -> V
         let kind = text(&s, &["spec", "type"]);
         let lb: Vec<String> = s["status"]["loadBalancer"]["ingress"].as_array().map(|a| a.iter().map(|i| i["ip"].as_str().or(i["hostname"].as_str()).unwrap_or_default().to_owned()).collect()).unwrap_or_default();
         let address = if lb.is_empty() { text(&s, &["spec", "clusterIP"]) } else { lb.join(", ") };
+        let host = address.split(", ").next().unwrap_or_default().to_owned();
         let ports = s["spec"]["ports"]
             .as_array()
             .map(|ps| {
                 ps.iter()
                     .map(|p| {
-                        let mut t = format!("{} \u{2192} {}/{}", p["port"].as_u64().unwrap_or(0), value_text(&p["targetPort"]), p["protocol"].as_str().unwrap_or("TCP"));
-                        if let Some(n) = p["nodePort"].as_u64() {
-                            t.push_str(&format!(" (node {n})"));
-                        }
-                        t
+                        let at = format!("{host}:{}", p["port"].as_u64().unwrap_or(0));
+                        let to = format!("{}/{}", value_text(&p["targetPort"]), p["protocol"].as_str().unwrap_or("TCP"));
+                        (at, to, p["nodePort"].as_u64().map(|n| n.to_string()).unwrap_or_default())
                     })
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                    .collect()
             })
             .unwrap_or_default();
         out.push(Route { what: format!("Service {name}"), kind, address, ports });
@@ -182,12 +181,8 @@ pub fn routes(labels: &[(String, String)], services: &str, ingresses: &str) -> V
                 }
                 let port = &path["backend"]["service"]["port"];
                 let port = port["number"].as_u64().map_or_else(|| port["name"].as_str().unwrap_or_default().to_owned(), |n| n.to_string());
-                out.push(Route {
-                    what: format!("Ingress {name}"),
-                    kind: "Ingress".into(),
-                    address: format!("{}://{host}{}", if tls { "https" } else { "http" }, path["path"].as_str().unwrap_or("/")),
-                    ports: format!("\u{2192} {svc}:{port}"),
-                });
+                let url = format!("{}://{host}{}", if tls { "https" } else { "http" }, path["path"].as_str().unwrap_or("/"));
+                out.push(Route { what: format!("Ingress {name}"), kind: "Ingress".into(), address: url.clone(), ports: vec![(url, format!("{svc}:{port}"), String::new())] });
             }
         }
     }
@@ -268,9 +263,10 @@ mod tests {
             {"path":"/cart","backend":{"service":{"name":"cart","port":{"number":80}}}}]}}]}}]}"#;
         let r = routes(&labels, services, ingresses);
         assert_eq!(r.iter().map(|r| r.what.as_str()).collect::<Vec<_>>(), ["Service shop", "Service lb", "Ingress shop"]);
-        assert_eq!((r[0].address.as_str(), r[0].ports.as_str()), ("10.0.0.5", "80 \u{2192} 8080/TCP (node 30080)"));
-        assert_eq!(r[1].address, "34.1.2.3");
-        assert_eq!((r[2].address.as_str(), r[2].ports.as_str()), ("https://shop.example.com/", "\u{2192} shop:80"));
+        let port = |a: &str, b: &str, c: &str| (a.to_owned(), b.to_owned(), c.to_owned());
+        assert_eq!(r[0].ports, [port("10.0.0.5:80", "8080/TCP", "30080")]);
+        assert_eq!(r[1].ports, [port("34.1.2.3:443", "8443/TCP", "")]);
+        assert_eq!(r[2].ports, [port("https://shop.example.com/", "shop:80", "")]);
         assert!(routes(&labels, "nope", "").is_empty());
     }
 }

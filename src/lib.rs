@@ -1010,7 +1010,7 @@ mod extension {
                     if self.ns() == ALL {
                         columns.push("Namespace".into());
                     }
-                    parts.push(Node::Table { id: "warnings".into(), columns, rows: rows.clone(), selected: None, search: None, checked: None });
+                    parts.push(Node::Table { id: "warnings".into(), columns, rows: rows.clone(), selected: None, search: None, checked: None, copy: false });
                 }
                 Err(_) => {}
             }
@@ -1084,13 +1084,31 @@ mod extension {
                 Some(Ok(yaml)) => parts.push(Node::Log { text: yaml.clone(), lines: Vec::new(), columns: Vec::new(), follow: None }),
                 Some(Err(e)) => parts.push(Node::text(e.clone(), TextStyle::Error)),
                 None => {
-                    parts.push(Node::text("Containers", TextStyle::Title));
-                    let rows = d
+                    // Details to read and copy: text wraps, a click copies a cell.
+                    let copy_table = |id: &str, columns: &[&str], rows: Vec<Row>| Node::Table { id: id.into(), columns: columns.iter().map(|c| c.to_string()).collect(), rows, selected: None, search: None, checked: None, copy: true };
+                    let hint = |title: &str| Node::row(vec![Node::text(title, TextStyle::Title), Node::text("click a cell to copy it", TextStyle::Muted)]);
+                    parts.push(hint("Containers"));
+                    let dash = |t: &str| if t.is_empty() { "\u{2014}".to_owned() } else { t.to_owned() };
+                    let rows = d.containers.iter().map(|c| Row { id: c.name.clone(), cells: vec![c.name.clone(), c.image.clone(), dash(&c.requests), dash(&c.limits), dash(&c.probes)], status: None }).collect();
+                    parts.push(copy_table("containers", &["Name", "Image", "Requests", "Limits", "Probes"], rows));
+                    let ports: Vec<Row> = d
                         .containers
                         .iter()
-                        .map(|c| Row { id: c.name.clone(), cells: vec![c.name.clone(), c.image.clone(), c.ports.join(", "), c.requests.clone(), c.limits.clone(), c.probes.clone()], status: None })
+                        .flat_map(|c| c.ports.iter().map(move |p| (c.name.clone(), p.clone())))
+                        .enumerate()
+                        .map(|(i, (container, port))| {
+                            let (name, at) = match port.rsplit_once(' ') {
+                                Some((n, at)) => (n.to_owned(), at.to_owned()),
+                                None => ("\u{2014}".to_owned(), port),
+                            };
+                            let (number, protocol) = at.split_once('/').map_or((at.clone(), String::new()), |(n, p)| (n.to_owned(), p.to_owned()));
+                            Row { id: i.to_string(), cells: vec![container, name, number, protocol], status: None }
+                        })
                         .collect();
-                    parts.push(Node::Table { id: "containers".into(), columns: ["Name", "Image", "Ports", "Requests", "Limits", "Probes"].map(String::from).to_vec(), rows, selected: None, search: None, checked: None });
+                    if !ports.is_empty() {
+                        parts.push(Node::text("Container ports", TextStyle::Title));
+                        parts.push(copy_table("ports", &["Container", "Name", "Port", "Protocol"], ports));
+                    }
                     parts.push(Node::text("Reached at", TextStyle::Title));
                     if open.routes.is_empty() {
                         parts.push(Node::text("No Service selects these pods, so they are reached only by their own addresses.", TextStyle::Muted));
@@ -1098,19 +1116,20 @@ mod extension {
                         let rows = open
                             .routes
                             .iter()
+                            .flat_map(|r| r.ports.iter().map(move |(at, to, node)| vec![r.what.clone(), r.kind.clone(), at.clone(), to.clone(), dash(node)]))
                             .enumerate()
-                            .map(|(i, r)| Row { id: i.to_string(), cells: vec![r.what.clone(), r.kind.clone(), r.address.clone(), r.ports.clone()], status: None })
+                            .map(|(i, cells)| Row { id: i.to_string(), cells, status: None })
                             .collect();
-                        parts.push(Node::Table { id: "routes".into(), columns: ["Name", "Type", "Address", "Ports"].map(String::from).to_vec(), rows, selected: None, search: None, checked: None });
+                        parts.push(copy_table("routes", &["Name", "Type", "Address", "Goes to", "Node port"], rows));
                     }
                     if !d.conditions.is_empty() {
                         parts.push(Node::text("Conditions", TextStyle::Title));
-                        parts.push(Node::Table { id: "conditions".into(), columns: ["Type", "Status", "Reason", "Message"].map(String::from).to_vec(), rows: d.condition_rows(), selected: None, search: None, checked: None });
+                        parts.push(copy_table("conditions", &["Type", "Status", "Reason", "Message"], d.condition_rows()));
                     }
                     let owned: Vec<Pod> = self.pods.iter().filter(|p| d.owns(p)).cloned().collect();
                     parts.push(Node::row(vec![Node::text("Pods", TextStyle::Title), Node::text(format!("{} \u{b7} click a pod for its log", owned.len()), TextStyle::Muted)]));
                     let table = resources::pod_table(&owned, now(), false);
-                    parts.push(Node::Table { id: "deployment-pods".into(), columns: table.columns, rows: table.rows, selected: None, search: None, checked: None });
+                    parts.push(Node::Table { id: "deployment-pods".into(), columns: table.columns, rows: table.rows, selected: None, search: None, checked: None, copy: false });
                 }
             }
         }
@@ -1154,6 +1173,7 @@ mod extension {
                         selected: None,
                         search: Some(format!("Search {label}")),
                         checked: deploys.then(|| self.checked.clone()),
+                        copy: false,
                     });
                 }
             }
