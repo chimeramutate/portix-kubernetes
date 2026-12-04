@@ -625,10 +625,10 @@ mod extension {
                     .collect();
                 // A pod that cannot give its log (still starting) is left out, as --ignore-errors does.
                 let answers = kubectl_all(&source, calls);
-                let text = answers.iter().filter_map(|a| a.as_ref().ok()).map(String::as_str).collect::<Vec<_>>().join("\n");
+                let texts: Vec<&str> = answers.iter().filter_map(|a| a.as_ref().ok()).map(String::as_str).collect();
                 return match answers.iter().find_map(|a| a.as_ref().err()) {
-                    Some(e) if text.is_empty() => Err(e.clone()),
-                    _ => Ok(logs::sorted(&text)),
+                    Some(e) if texts.iter().all(|t| t.trim().is_empty()) => Err(e.clone()),
+                    _ => Ok(logs::sorted_newest(&texts)),
                 };
             }
             let mut args = vec!["--context", &ctx, "--namespace", &tab.namespace, "logs"];

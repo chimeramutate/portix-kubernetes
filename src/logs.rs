@@ -75,6 +75,24 @@ fn time_of(line: &str) -> Option<&str> {
 
 /// The lines of kubectl's output in time order: several pods come one pod
 /// after another. A line without a time stays after the one before it.
+/// Several logs as one, in time order, only the newest [`LINES`]: more are
+/// never shown, so with many pods of long lines nothing more is copied.
+pub fn sorted_newest(texts: &[&str]) -> String {
+    let mut lines: Vec<(&str, &str)> = Vec::new();
+    for text in texts {
+        let mut last = "";
+        for l in text.lines() {
+            if let Some(t) = time_of(l) {
+                last = t;
+            }
+            lines.push((last, l));
+        }
+    }
+    lines.sort_by(|a, b| a.0.cmp(b.0));
+    let skip = lines.len().saturating_sub(LINES);
+    lines[skip..].iter().map(|(_, l)| format!("{l}\n")).collect()
+}
+
 pub fn sorted(text: &str) -> String {
     let mut last = "";
     let mut lines: Vec<(&str, &str)> = text
@@ -257,6 +275,17 @@ pub fn no_pods(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn many_logs_keep_the_newest_lines_in_time_order() {
+        let a = "2026-12-04T10:00:01Z a1\n2026-12-04T10:00:03Z a3\n";
+        let b = "2026-12-04T10:00:02Z b2\n  more of b2\n";
+        assert_eq!(sorted_newest(&[a, b]), "2026-12-04T10:00:01Z a1\n2026-12-04T10:00:02Z b2\n  more of b2\n2026-12-04T10:00:03Z a3\n");
+        let many: String = (0..LINES + 50).map(|i| format!("2026-12-04T10:{:02}:{:02}Z n{i}\n", i / 60 % 60, i % 60)).collect();
+        let kept = sorted_newest(&[&many]);
+        assert_eq!(kept.lines().count(), LINES);
+        assert!(kept.ends_with(&format!("n{}\n", LINES + 49)), "the newest stay");
+    }
 
     #[test]
     fn each_choice_asks_kubectl_for_its_lines() {
