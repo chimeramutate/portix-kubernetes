@@ -10,6 +10,7 @@ mod files;
 mod logs;
 mod sources;
 mod pods;
+mod resources;
 mod profiles;
 
 /// What kubectl said went wrong, short enough to read: its own message,
@@ -64,6 +65,7 @@ mod extension {
     use portix_extension::guest::portix::extension::{files as private_files, process, ssh, storage};
     use portix_extension::guest::{Guest, export_extension};
     use portix_extension::ui::{Card, Field, Node, Row, Status, Step, StepState, Tab, TextStyle};
+    use crate::resources::{self, ALL, LOGS, OVERVIEW};
 
     use crate::pods::{self, Pod};
     use crate::profiles::{self, Kind, Profile};
@@ -152,9 +154,17 @@ mod extension {
         contexts: Vec<Context>,
         context: Option<String>,
         namespaces: Vec<String>,
+        /// A namespace, or [`ALL`].
         namespace: Option<String>,
-        /// The pods of `namespace`, listed at the left.
+        /// The section open: one of `resources::NAV`.
+        section: String,
+        /// The open section's table, or why kubectl could not list it.
+        listing: Option<Result<resources::Table, String>>,
+        /// The overview: its cards, and the warning events.
+        overview: Option<(Vec<Card>, Result<Vec<Row>, String>)>,
+        /// The pods last listed, and of which namespace: a log tab picks from them.
         pods: Vec<Pod>,
+        pods_of: String,
         tabs: Vec<LogTab>,
         active: usize,
         next_tab: u32,
@@ -169,6 +179,7 @@ mod extension {
         /// None: every pod of the namespace.
         pod: Option<String>,
         container: Option<String>,
+        containers: Vec<String>,
         /// One of `logs::WINDOWS`.
         window: String,
         /// The time typed for "From a time…", as RFC 3339.
@@ -180,7 +191,7 @@ mod extension {
 
     impl LogTab {
         fn new(id: u32, namespace: String) -> LogTab {
-            LogTab { id, namespace, pod: None, container: None, window: logs::WINDOWS[0].into(), from: None, live: false, logs: None }
+            LogTab { id, namespace, pod: None, container: None, containers: Vec::new(), window: logs::WINDOWS[0].into(), from: None, live: false, logs: None }
         }
 
         fn label(&self) -> String {
@@ -257,8 +268,8 @@ mod extension {
             self.contexts.clear();
             self.context = None;
             self.namespaces.clear();
-            self.pods.clear();
-            self.tabs.clear();
+            self.listing = None;
+            self.overview = None;
 
             let labels = ["Server", "kubectl", "Cluster"];
             let fail = |s: &mut State, mut done: Vec<Step>| {
@@ -316,10 +327,18 @@ mod extension {
 
             self.contexts = contexts;
             self.context = self.contexts.first().map(|c| c.name.clone());
-            self.namespace = Some("default".into());
+            self.open_context();
+        }
+
+        /// A context opens on its overview, every namespace at once.
+        fn open_context(&mut self) {
+            self.namespace = Some(ALL.into());
+            self.section = OVERVIEW.into();
+            self.tabs.clear();
+            self.pods.clear();
+            self.pods_of.clear();
             self.load_namespaces();
-            self.load_pods();
-            self.add_tab();
+            self.load_section();
         }
 
         fn load_namespaces(&mut self) {
@@ -327,21 +346,84 @@ mod extension {
             let (source, ctx) = (self.source(), self.context());
             self.namespaces = kubectl(&source, &["--context", &ctx, "get", "namespaces", "-o", "json"])
                 .and_then(|b| pods::parse_namespaces(&b))
-                .unwrap_or_else(|_| self.namespace.iter().cloned().collect());
+                .unwrap_or_else(|_| self.namespace.iter().filter(|n| *n != ALL).cloned().collect());
         }
 
         fn ns(&self) -> String {
-            self.namespace.clone().unwrap_or_else(|| "default".into())
+            self.namespace.clone().unwrap_or_else(|| ALL.into())
         }
 
-        fn load_pods(&mut self) {
-            let (source, ctx, ns) = (self.source(), self.context(), self.ns());
-            match kubectl(&source, &["--context", &ctx, "--namespace", &ns, "get", "pods", "-o", "json"]).and_then(|b| pods::parse_pods(&b)) {
-                Ok(p) => self.pods = p,
-                Err(e) => {
-                    self.pods.clear();
-                    self.notice = Some(e);
+        /// The namespace a new log tab reads: every namespace is too many.
+        fn log_ns(&self) -> String {
+            Some(self.ns()).filter(|n| n != ALL).unwrap_or_else(|| "default".into())
+        }
+
+        /// kubectl's answer listing `kind` in the namespace chosen.
+        fn get(&self, kind: &str, namespace: &str) -> Result<String, String> {
+            let (source, ctx) = (self.source(), self.context());
+            let mut args = vec!["--context".to_owned(), ctx];
+            args.extend(resources::args(kind, namespace));
+            kubectl(&source, &args.iter().map(String::as_str).collect::<Vec<_>>())
+        }
+
+        fn load_pods(&mut self, namespace: &str) -> Result<(), String> {
+            let pods = self.get("pods", namespace).and_then(|b| pods::parse_pods(&b))?;
+            self.pods = pods;
+            self.pods_of = namespace.to_owned();
+            Ok(())
+        }
+
+        /// The open section again, from the cluster.
+        fn load_section(&mut self) {
+            let (now, ns) = (now(), self.ns());
+            let all = ns == ALL;
+            match self.section.clone().as_str() {
+                OVERVIEW => {
+                    let nodes = self.get("nodes", &ns).and_then(|b| resources::table("nodes", &b, now, false));
+                    let pods = self.load_pods(&ns).map(|_| resources::pod_table(&self.pods, now, false));
+                    let events = self.get("events", &ns).and_then(|b| resources::table("events", &b, now, all));
+                    let card = |id: &str, title: &str, t: &Result<resources::Table, String>, say: &dyn Fn(usize, usize, usize) -> String| {
+                        let (subtitle, badge) = match t {
+                            Ok(t) => {
+                                let (ok, warn, bad) = resources::counts(&t.rows);
+                                (say(ok, warn, bad), t.rows.len().to_string())
+                            }
+                            Err(e) => (e.clone(), String::new()),
+                        };
+                        Card { id: id.into(), title: title.into(), subtitle, badge }
+                    };
+                    let cards = vec![
+                        card("nodes", "Nodes", &nodes, &|ok, warn, bad| format!("{ok} of {} ready", ok + warn + bad)),
+                        card("pods", "Pods", &pods, &|ok, warn, bad| format!("{ok} fine · {warn} starting · {bad} failing")),
+                        card("events", "Warnings", &events, &|_, warn, _| format!("{warn} warning events")),
+                    ];
+                    let warnings = events.map(|t| {
+                        let mut columns = t.rows;
+                        columns.retain(|r| r.status == Some(Status::Warning));
+                        columns.truncate(200);
+                        columns
+                    });
+                    self.overview = Some((cards, warnings));
                 }
+                LOGS => {
+                    if self.tabs.is_empty() {
+                        self.add_tab();
+                    } else {
+                        self.load_logs();
+                    }
+                }
+                "pods" => {
+                    let loaded = self.load_pods(&ns);
+                    self.listing = Some(loaded.map(|_| resources::pod_table(&self.pods, now, all)));
+                }
+                kind => self.listing = Some(self.get(kind, &ns).and_then(|b| resources::table(kind, &b, now, all))),
+            }
+        }
+
+        fn open_section(&mut self, section: &str) {
+            if resources::known(section) {
+                self.section = section.to_owned();
+                self.load_section();
             }
         }
 
@@ -353,23 +435,28 @@ mod extension {
             self.tabs.get_mut(self.active)
         }
 
-        /// A new tab with every pod of the namespace at the left.
+        /// A new tab with every pod of the namespace.
         fn add_tab(&mut self) {
             self.next_tab += 1;
-            self.tabs.push(LogTab::new(self.next_tab, self.ns()));
+            let ns = self.log_ns();
+            self.tabs.push(LogTab::new(self.next_tab, ns.clone()));
             self.active = self.tabs.len() - 1;
+            self.pods_for(&ns);
             self.load_logs();
+        }
+
+        /// The pods a tab picks from are the ones of its namespace.
+        fn pods_for(&mut self, ns: &str) {
+            if self.pods_of != ns {
+                let _ = self.load_pods(ns);
+            }
         }
 
         fn select_tab(&mut self, id: &str) {
             let Some(ix) = self.tabs.iter().position(|t| t.id.to_string() == id) else { return };
             self.active = ix;
-            // The list at the left follows the tab's namespace.
             let ns = self.tabs[ix].namespace.clone();
-            if self.namespace.as_deref() != Some(ns.as_str()) {
-                self.namespace = Some(ns);
-                self.load_pods();
-            }
+            self.pods_for(&ns);
         }
 
         fn close_tab(&mut self, id: &str) {
@@ -385,22 +472,36 @@ mod extension {
             self.select_tab(&id);
         }
 
-        /// The tab shows every pod of the namespace at the left.
-        fn show_all(&mut self) {
-            let ns = self.ns();
+        /// The tab shows every pod of `ns`.
+        fn show_all(&mut self, ns: String) {
+            self.pods_for(&ns);
             let Some(t) = self.tab_mut() else { return };
             t.namespace = ns;
             t.pod = None;
             t.container = None;
+            t.containers.clear();
             self.load_logs();
         }
 
-        fn open_pod(&mut self, pod: &str) {
-            let (ns, container) = (self.ns(), self.pods.iter().find(|p| p.name == pod).and_then(|p| p.containers.first().cloned()));
+        /// A pod's log, by `namespace/name`: in its own tab, or in the one open.
+        fn open_pod(&mut self, id: &str, new_tab: bool) {
+            let Some((ns, name)) = id.split_once('/') else { return };
+            let containers = self.pods.iter().find(|p| p.namespace == ns && p.name == name).map(|p| p.containers.clone()).unwrap_or_default();
+            self.section = LOGS.into();
+            if new_tab {
+                if let Some(ix) = self.tabs.iter().position(|t| t.namespace == ns && t.pod.as_deref() == Some(name)) {
+                    self.active = ix;
+                    return self.load_logs();
+                }
+                self.next_tab += 1;
+                self.tabs.push(LogTab::new(self.next_tab, ns.to_owned()));
+                self.active = self.tabs.len() - 1;
+            }
             let Some(t) = self.tab_mut() else { return };
-            t.namespace = ns;
-            t.pod = Some(pod.to_owned());
-            t.container = container;
+            t.namespace = ns.to_owned();
+            t.pod = Some(name.to_owned());
+            t.container = containers.first().cloned();
+            t.containers = containers;
             self.load_logs();
         }
 
@@ -586,35 +687,18 @@ mod extension {
             Node::column(parts)
         }
 
-        /// The column at the left: back, the context and namespace, the pods.
-        fn side(&self, now: i64) -> Vec<Node> {
+        /// The column at the left: back, the context and namespace, the sections.
+        fn side(&self) -> Vec<Node> {
             let name = self.target.as_ref().map(Target::name).unwrap_or_default();
+            let mut namespaces = vec![ALL.to_owned()];
+            namespaces.extend(self.namespaces.iter().cloned());
             let mut parts = vec![
                 Node::row(vec![Node::Button { id: "back".into(), label: "← Servers".into(), primary: false }, Node::Button { id: "refresh".into(), label: "Refresh".into(), primary: false }]),
                 Node::text(name, TextStyle::Title),
                 Node::Select { id: "context".into(), label: "Context".into(), options: self.contexts.iter().map(|c| c.name.clone()).collect(), selected: self.context.clone() },
-                Node::Select { id: "namespace".into(), label: "Namespace".into(), options: self.namespaces.clone(), selected: self.namespace.clone() },
+                Node::Select { id: "namespace".into(), label: "Namespace".into(), options: namespaces, selected: self.namespace.clone() },
+                Node::Nav { id: "nav".into(), groups: resources::nav(), selected: Some(self.section.clone()) },
             ];
-            let all = self.tab().is_some_and(|t| t.pod.is_none() && Some(&t.namespace) == self.namespace.as_ref());
-            parts.push(Node::Button { id: "all".into(), label: "Logs of all pods".into(), primary: !all });
-            if self.pods.is_empty() {
-                parts.push(Node::text(format!("No pods in {}.", self.namespace.as_deref().unwrap_or("this namespace")), TextStyle::Muted));
-            } else {
-                parts.push(Node::Table {
-                    id: "pods".into(),
-                    columns: vec![format!("Pods ({})", self.pods.len()), "Status".into()],
-                    rows: self
-                        .pods
-                        .iter()
-                        .map(|p| {
-                            let row = p.row(now);
-                            Row { cells: row.cells.into_iter().take(2).collect(), ..row }
-                        })
-                        .collect(),
-                    selected: self.tab().filter(|t| Some(&t.namespace) == self.namespace.as_ref()).and_then(|t| t.pod.clone()),
-                    search: Some("Search pods".into()),
-                });
-            }
             if self.saved_profile().is_some() {
                 parts.push(Node::Button { id: "remove".into(), label: "Remove connection".into(), primary: false });
             }
@@ -656,11 +740,75 @@ mod extension {
             parts
         }
 
-        /// The right side: the log tabs, and the open one's log.
-        fn main(&self, now: i64) -> Vec<Node> {
+        /// The right side: the section open.
+        fn main(&self) -> Vec<Node> {
             let mut parts = Vec::new();
             self.notice(&mut parts);
-            let Some(tab) = self.tab() else { return parts };
+            if self.expired() {
+                parts.push(Node::Empty { title: "The Rancher login has expired".into(), text: "Type the password again to get a new token.".into() });
+                parts.push(Node::Form { id: "relogin".into(), fields: vec![Field { name: "password".into(), label: "Password".into(), placeholder: String::new(), secret: true }], submit: "Log in again".into() });
+            }
+            match self.section.as_str() {
+                OVERVIEW => self.overview_view(&mut parts),
+                LOGS => self.logs_view(&mut parts),
+                _ => self.listing_view(&mut parts),
+            }
+            parts
+        }
+
+        /// A Rancher token that stopped working while browsing.
+        fn expired(&self) -> bool {
+            let listing = self.listing.as_ref().and_then(|l| l.as_ref().err()).filter(|_| self.section != OVERVIEW && self.section != LOGS);
+            let overview = self.overview.iter().flat_map(|(c, _)| c.iter()).filter(|c| c.badge.is_empty()).map(|c| &c.subtitle).filter(|_| self.section == OVERVIEW);
+            self.saved_profile().is_some_and(|p| p.kind == Kind::Rancher) && listing.into_iter().chain(overview).any(|e| sources::expired(e))
+        }
+
+        fn where_(&self) -> String {
+            match self.ns() {
+                n if n == ALL => "all namespaces".into(),
+                n => n,
+            }
+        }
+
+        fn overview_view(&self, parts: &mut Vec<Node>) {
+            parts.push(Node::text(format!("Overview · {}", self.where_()), TextStyle::Title));
+            let Some((cards, warnings)) = &self.overview else { return };
+            parts.push(Node::Cards { id: "overview".into(), cards: cards.clone(), search: None });
+            match warnings {
+                Ok(rows) if rows.is_empty() => parts.push(Node::text("No warning events.", TextStyle::Muted)),
+                Ok(rows) => {
+                    parts.push(Node::text("Warning events", TextStyle::Title));
+                    let mut columns: Vec<String> = ["Message", "Type", "Object", "Reason", "Count", "Age"].map(String::from).to_vec();
+                    if self.ns() == ALL {
+                        columns.push("Namespace".into());
+                    }
+                    parts.push(Node::Table { id: "warnings".into(), columns, rows: rows.clone(), selected: None, search: None });
+                }
+                Err(_) => {}
+            }
+        }
+
+        fn listing_view(&self, parts: &mut Vec<Node>) {
+            let label = resources::label(&self.section);
+            let scope = if resources::cluster_wide(&self.section) { "cluster".to_owned() } else { self.where_() };
+            match &self.listing {
+                None => {}
+                Some(Err(e)) => {
+                    parts.push(Node::text(label, TextStyle::Title));
+                    parts.push(Node::text(e.clone(), TextStyle::Error));
+                }
+                Some(Ok(t)) if t.rows.is_empty() => parts.push(Node::Empty { title: format!("No {label}"), text: format!("There are none in {scope}.") }),
+                Some(Ok(t)) => {
+                    let hint = if self.section == "pods" { " · click a pod for its log" } else { "" };
+                    parts.push(Node::row(vec![Node::text(label, TextStyle::Title), Node::text(format!("{} in {scope}{hint}", t.rows.len()), TextStyle::Muted)]));
+                    parts.push(Node::Table { id: "resources".into(), columns: t.columns.clone(), rows: t.rows.clone(), selected: None, search: Some(format!("Search {label}")) });
+                }
+            }
+        }
+
+        /// The log tabs, and the open one's log.
+        fn logs_view(&self, parts: &mut Vec<Node>) {
+            let Some(tab) = self.tab() else { return };
             parts.push(Node::Tabs {
                 id: "tabs".into(),
                 tabs: self.tabs.iter().map(|t| Tab { id: t.id.to_string(), label: t.label() }).collect(),
@@ -668,10 +816,10 @@ mod extension {
                 closable: true,
                 add: Some("New tab".into()),
             });
-            let pod = tab.pod.as_ref().and_then(|n| self.pods.iter().find(|p| &p.name == n && Some(&tab.namespace) == self.namespace.as_ref()));
+            let pod = tab.pod.as_ref().and_then(|n| self.pods.iter().find(|p| &p.name == n && p.namespace == tab.namespace));
             match (&tab.pod, pod) {
                 (Some(name), Some(pod)) => {
-                    let age = pod.row(now).cells.get(4).cloned().unwrap_or_default();
+                    let age = pod.row(now()).cells.get(4).cloned().unwrap_or_default();
                     let status = match pod.severity() {
                         Status::Ok => TextStyle::Muted,
                         _ => TextStyle::Error,
@@ -682,9 +830,11 @@ mod extension {
                 (Some(name), None) => parts.push(Node::text(format!("{name} · {}", tab.namespace), TextStyle::Title)),
                 (None, _) => parts.push(Node::text(format!("All pods in {}", tab.namespace), TextStyle::Title)),
             }
-            let mut controls = Vec::new();
-            if let Some(pod) = pod {
-                controls.push(Node::Select { id: "container".into(), label: "Container".into(), options: pod.containers.clone(), selected: tab.container.clone() });
+            let mut pods = vec![ALL_PODS.to_owned()];
+            pods.extend(self.pods.iter().filter(|p| p.namespace == tab.namespace).map(|p| p.name.clone()));
+            let mut controls = vec![Node::Select { id: "pod".into(), label: "Pod".into(), options: pods, selected: Some(tab.pod.clone().unwrap_or_else(|| ALL_PODS.into())) }];
+            if tab.pod.is_some() {
+                controls.push(Node::Select { id: "container".into(), label: "Container".into(), options: tab.containers.clone(), selected: tab.container.clone() });
             }
             controls.push(Node::Select { id: "window".into(), label: "Time (UTC)".into(), options: logs::WINDOWS.iter().map(|w| w.to_string()).collect(), selected: Some(tab.window.clone()) });
             controls.push(Node::Button { id: "live".into(), label: if tab.live { "Live: on".into() } else { "Live: off".into() }, primary: tab.live });
@@ -699,10 +849,9 @@ mod extension {
             parts.push(match &tab.logs {
                 None => Node::text("Type a time to show the log from.", TextStyle::Muted),
                 Some(Ok(lines)) if lines.is_empty() && !tab.live => Node::Empty { title: "No log lines".into(), text: "Nothing was written in this time. Pick a longer time, or turn Live on to wait for new lines.".into() },
-                Some(Ok(lines)) => Node::Log { text: logs::shown(lines), follow: tab.live.then(|| "tick".into()) },
+                Some(Ok(lines)) => Node::Log { text: String::new(), lines: logs::shown(lines), follow: tab.live.then(|| "tick".into()) },
                 Some(Err(e)) => Node::text(e.clone(), TextStyle::Error),
             });
-            parts
         }
 
         fn view(&self) -> Node {
@@ -712,9 +861,14 @@ mod extension {
             if let Some(steps) = &self.steps {
                 return self.failed(steps);
             }
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-            Node::Split { side: self.side(now), main: self.main(now) }
+            Node::Split { side: self.side(), main: self.main() }
         }
+    }
+
+    const ALL_PODS: &str = "All pods";
+
+    fn now() -> i64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
     }
 
     /// Logs in to Rancher with a local user's name and password: Rancher
@@ -792,10 +946,14 @@ mod extension {
                         None => s.list(),
                     },
                     "back" => s.list(),
-                    "retry" | "refresh" => {
+                    "retry" => {
                         if let Some(t) = s.target.clone() {
                             s.connect(t);
                         }
+                    }
+                    "refresh" => {
+                        s.load_namespaces();
+                        s.load_section();
                     }
                     "new" => s.form = Some(NewForm { kind: Kind::File, file: None }),
                     "cancel" => s.form = None,
@@ -813,21 +971,25 @@ mod extension {
                     "remove" => s.remove(),
                     "relogin" => s.relogin(&value),
                     "context" => {
-                        s.namespace = Some("default".into());
                         s.context = Some(value);
-                        s.load_namespaces();
-                        s.load_pods();
-                        s.tabs.clear();
-                        s.add_tab();
+                        s.open_context();
                     }
-                    // A namespace shows its pods, and the tab their logs.
+                    // A namespace narrows the section; in the logs, the open tab reads it.
                     "namespace" => {
                         s.namespace = Some(value);
-                        s.load_pods();
-                        s.show_all();
+                        if s.section == LOGS {
+                            let ns = s.log_ns();
+                            s.show_all(ns);
+                        } else {
+                            s.load_section();
+                        }
                     }
-                    "all" => s.show_all(),
-                    "pods" => s.open_pod(&value),
+                    "nav" | "overview" => s.open_section(&value),
+                    "resources" if s.section == "pods" => s.open_pod(&value, true),
+                    "pod" => {
+                        let ns = s.tab().map(|t| t.namespace.clone()).unwrap_or_default();
+                        if value == ALL_PODS { s.show_all(ns) } else { s.open_pod(&format!("{ns}/{value}"), false) }
+                    }
                     "tabs" => s.select_tab(&value),
                     "tabs-close" => s.close_tab(&value),
                     "tabs-add" => s.add_tab(),
@@ -857,7 +1019,7 @@ mod extension {
                             t.live = !t.live;
                         }
                     }
-                    "tick" if s.tab().is_some_and(|t| t.live) => s.follow(),
+                    "tick" if s.section == LOGS && s.tab().is_some_and(|t| t.live) => s.follow(),
                     _ => {}
                 }
             })

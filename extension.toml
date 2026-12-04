@@ -1,9 +1,9 @@
 id = "kubernetes"
 name = "Kubernetes"
-version = "0.1.3"
+version = "0.1.4"
 schema_version = 1
 authors = ["Portix"]
-description = "Pods and their logs from your clusters: your kubeconfig, kubeconfig files, the SSH servers you allow in their Portix profile, or a Rancher login. Read-only on your clusters: it runs only kubectl commands that read, plus the Rancher login."
+description = "Browse your clusters: nodes, workloads, network, config, storage, events, and pod logs. From your kubeconfig, kubeconfig files, the SSH servers you allow in their Portix profile, or a Rancher login. Read-only on your clusters: it runs only kubectl commands that read, plus the Rancher login."
 repository = "https://github.com/chimeramutate/portix-kubernetes"
 
 [views.pods]
@@ -31,16 +31,6 @@ args = ["config", "current-context"]
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
-args = ["--context", "*", "get", "namespaces", "-o", "json"]
-
-[[capabilities]]
-kind = "process:exec"
-command = "kubectl"
-args = ["--context", "*", "--namespace", "*", "get", "pods", "-o", "json"]
-
-[[capabilities]]
-kind = "process:exec"
-command = "kubectl"
 args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--tail", "2000"]
 [[capabilities]]
 kind = "process:exec"
@@ -60,16 +50,6 @@ args = ["--kubeconfig", "*", "config", "get-contexts", "-o", "name"]
 kind = "process:exec"
 command = "kubectl"
 args = ["--kubeconfig", "*", "config", "current-context"]
-
-[[capabilities]]
-kind = "process:exec"
-command = "kubectl"
-args = ["--kubeconfig", "*", "--context", "*", "get", "namespaces", "-o", "json"]
-
-[[capabilities]]
-kind = "process:exec"
-command = "kubectl"
-args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "get", "pods", "-o", "json"]
 
 [[capabilities]]
 kind = "process:exec"
@@ -182,16 +162,6 @@ args = ["config", "current-context"]
 [[capabilities]]
 kind = "ssh:exec"
 command = "kubectl"
-args = ["--context", "*", "get", "namespaces", "-o", "json"]
-
-[[capabilities]]
-kind = "ssh:exec"
-command = "kubectl"
-args = ["--context", "*", "--namespace", "*", "get", "pods", "-o", "json"]
-
-[[capabilities]]
-kind = "ssh:exec"
-command = "kubectl"
 args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--tail", "2000"]
 
 [[capabilities]]
@@ -218,3 +188,83 @@ args = ["--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!
 kind = "ssh:exec"
 command = "kubectl"
 args = ["--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--since-time", "*", "--tail", "2000"]
+
+# Listing what the cluster browser shows: one kind at a time, in a
+# namespace or in all of them (`a|b|c` is exactly one of those words).
+# Secrets are listed by name, type and age only; their values are never read.
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "get", "pods|deployments|statefulsets|daemonsets|jobs|cronjobs|services|ingresses|horizontalpodautoscalers|configmaps|persistentvolumeclaims|events", "-o", "json"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "get", "pods|deployments|statefulsets|daemonsets|jobs|cronjobs|services|ingresses|horizontalpodautoscalers|configmaps|persistentvolumeclaims|events", "--all-namespaces", "-o", "json"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "get", "nodes|namespaces|persistentvolumes", "-o", "json"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "get", "secrets", "-o", "custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,TYPE:.type,CREATED:.metadata.creationTimestamp", "--no-headers"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "get", "secrets", "--all-namespaces", "-o", "custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,TYPE:.type,CREATED:.metadata.creationTimestamp", "--no-headers"]
+
+# The same with a kubeconfig file you added, or a Rancher login's.
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "get", "pods|deployments|statefulsets|daemonsets|jobs|cronjobs|services|ingresses|horizontalpodautoscalers|configmaps|persistentvolumeclaims|events", "-o", "json"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "get", "pods|deployments|statefulsets|daemonsets|jobs|cronjobs|services|ingresses|horizontalpodautoscalers|configmaps|persistentvolumeclaims|events", "--all-namespaces", "-o", "json"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "get", "nodes|namespaces|persistentvolumes", "-o", "json"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "get", "secrets", "-o", "custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,TYPE:.type,CREATED:.metadata.creationTimestamp", "--no-headers"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "get", "secrets", "--all-namespaces", "-o", "custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,TYPE:.type,CREATED:.metadata.creationTimestamp", "--no-headers"]
+
+# The same on a server whose SSH profile allows this extension.
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "get", "pods|deployments|statefulsets|daemonsets|jobs|cronjobs|services|ingresses|horizontalpodautoscalers|configmaps|persistentvolumeclaims|events", "-o", "json"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "get", "pods|deployments|statefulsets|daemonsets|jobs|cronjobs|services|ingresses|horizontalpodautoscalers|configmaps|persistentvolumeclaims|events", "--all-namespaces", "-o", "json"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "get", "nodes|namespaces|persistentvolumes", "-o", "json"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "get", "secrets", "-o", "custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,TYPE:.type,CREATED:.metadata.creationTimestamp", "--no-headers"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "get", "secrets", "--all-namespaces", "-o", "custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,TYPE:.type,CREATED:.metadata.creationTimestamp", "--no-headers"]

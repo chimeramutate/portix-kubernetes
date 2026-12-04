@@ -2,6 +2,8 @@
 //! a live log added without repeating any. kubectl runs with --timestamps,
 //! so each line starts with its RFC 3339 time, in UTC.
 
+use portix_extension::ui::{LogLine, Status};
+
 /// Most lines kept and asked for; extension.toml allows this `--tail`.
 pub const LINES: usize = 2000;
 pub const LINES_ARG: &str = "2000";
@@ -103,28 +105,49 @@ pub fn merge(lines: &mut Vec<String>, new: &str) {
     lines.drain(..extra);
 }
 
-/// The lines as shown: `12-04 09:30:05` in place of the long timestamp.
-pub fn shown(lines: &[String]) -> String {
-    let mut out = String::new();
-    for l in lines {
-        let (prefix, rest) = split_prefix(l);
-        match time_of(l) {
-            Some(t) => {
-                out.push_str(&t[5..10]);
-                out.push(' ');
-                out.push_str(&t[11..19]);
-                // `[pod/web-1/web]` reads as `web-1/web`.
-                if !prefix.is_empty() {
-                    out.push(' ');
-                    out.push_str(&prefix[5..prefix.len() - 1]);
-                }
-                out.push_str(&rest[t.len()..]);
-            }
-            None => out.push_str(l),
+/// The lines as shown: the time (`2026-12-04 09:30:05`), the pod and
+/// container for a namespace's log, the message, and its level.
+pub fn shown(lines: &[String]) -> Vec<LogLine> {
+    lines
+        .iter()
+        .map(|l| {
+            let (prefix, rest) = split_prefix(l);
+            // `[pod/web-1/web]` reads as `web-1/web`.
+            let source = prefix.get(5..prefix.len().saturating_sub(1)).unwrap_or_default().to_owned();
+            let (time, text) = match time_of(l) {
+                Some(t) => (format!("{} {}", &t[..10], &t[11..19]), rest[t.len()..].strip_prefix(' ').unwrap_or(&rest[t.len()..]).to_owned()),
+                None => (String::new(), rest.to_owned()),
+            };
+            let status = level(&text);
+            LogLine { time, source, text, status }
+        })
+        .collect()
+}
+
+/// A line's level, to colour it: a structured one (`level=warn`,
+/// `"level":"error"`, klog's `E1204`) wins; else an error or warning word.
+pub fn level(text: &str) -> Option<Status> {
+    let b = text.as_bytes();
+    if b.len() > 5 && b[1..5].iter().all(u8::is_ascii_digit) && b[5] == b' ' {
+        match b[0] {
+            b'E' | b'F' => return Some(Status::Error),
+            b'W' => return Some(Status::Warning),
+            b'I' => return None,
+            _ => {}
         }
-        out.push('\n');
     }
-    out
+    let lower = text.to_ascii_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let of = |w: &str| match w {
+        "error" | "err" | "fatal" | "panic" | "critical" | "crit" | "emerg" | "alert" | "exception" | "traceback" => Some(Status::Error),
+        _ if w.ends_with("exception") => Some(Status::Error),
+        "warn" | "warning" => Some(Status::Warning),
+        _ => None,
+    };
+    if let Some(w) = words.windows(2).find(|w| matches!(w[0], "level" | "lvl" | "severity" | "loglevel")) {
+        return of(w[1]);
+    }
+    words.iter().find_map(|w| of(w))
 }
 
 #[cfg(test)]
@@ -165,7 +188,9 @@ mod tests {
     fn all_pods_read_as_one_stream() {
         let text = "[pod/web-1/web] 2026-12-04T10:00:03Z c\n[pod/web-1/web] 2026-12-04T10:00:05Z e\n[pod/api-2/api] 2026-12-04T10:00:01Z a\n[pod/api-2/api] 2026-12-04T10:00:04Z d\n  at stack\n";
         let lines: Vec<String> = sorted(text).lines().map(str::to_owned).collect();
-        assert_eq!(shown(&lines), "12-04 10:00:01 api-2/api a\n12-04 10:00:03 web-1/web c\n12-04 10:00:04 api-2/api d\n  at stack\n12-04 10:00:05 web-1/web e\n");
+        let cols: Vec<(String, String, String)> = shown(&lines).into_iter().map(|l| (l.time, l.source, l.text)).collect();
+        let t = |a: &str, b: &str, c: &str| (a.to_owned(), b.to_owned(), c.to_owned());
+        assert_eq!(cols, [t("2026-12-04 10:00:01", "api-2/api", "a"), t("2026-12-04 10:00:03", "web-1/web", "c"), t("2026-12-04 10:00:04", "api-2/api", "d"), t("", "", "  at stack"), t("2026-12-04 10:00:05", "web-1/web", "e")]);
         assert_eq!(last_time(&lines), Some("2026-12-04T10:00:05Z"));
         let mut kept = lines.clone();
         merge(&mut kept, "[pod/web-1/web] 2026-12-04T10:00:05Z e\n[pod/api-2/api] 2026-12-04T10:00:05Z f\n");
@@ -174,8 +199,24 @@ mod tests {
     }
 
     #[test]
-    fn times_are_shown_short() {
+    fn times_are_shown_in_their_column_and_levels_coloured() {
         let lines = ["2026-12-04T10:00:01.123456789Z GET /health 200".to_string(), "no time".to_string()];
-        assert_eq!(shown(&lines), "12-04 10:00:01 GET /health 200\nno time\n");
+        let shown = shown(&lines);
+        assert_eq!((shown[0].time.as_str(), shown[0].source.as_str(), shown[0].text.as_str()), ("2026-12-04 10:00:01", "", "GET /health 200"));
+        assert_eq!((shown[1].time.as_str(), shown[1].text.as_str()), ("", "no time"));
+        for (line, want) in [
+            ("ERROR db: connection refused", Some(Status::Error)),
+            (r#"{"level":"warn","msg":"slow"}"#, Some(Status::Warning)),
+            (r#"{"level":"info","msg":"no error here"}"#, None),
+            ("level=error msg=boom", Some(Status::Error)),
+            ("E1204 10:00:01.1 1 x.go:1] failed", Some(Status::Error)),
+            ("W1204 10:00:01.1 1 x.go:1] slow", Some(Status::Warning)),
+            ("java.lang.NullPointerException: x", Some(Status::Error)),
+            ("[WARNING] disk 91% full", Some(Status::Warning)),
+            ("GET /health 200", None),
+            ("errors=0 warnings=0", None),
+        ] {
+            assert_eq!(level(line), want, "{line}");
+        }
     }
 }

@@ -8,6 +8,7 @@ use serde_json::Value;
 #[derive(Debug, PartialEq)]
 pub struct Pod {
     pub name: String,
+    pub namespace: String,
     /// The phase, or the reason a container is waiting (CrashLoopBackOff, ImagePullBackOff…).
     pub status: String,
     pub ready: String,
@@ -45,7 +46,7 @@ impl Pod {
     }
 }
 
-fn text(v: &Value, path: &[&str]) -> String {
+pub fn text(v: &Value, path: &[&str]) -> String {
     path.iter().fold(v, |v, k| &v[k]).as_str().unwrap_or_default().to_owned()
 }
 
@@ -63,6 +64,7 @@ pub fn parse_pods(body: &str) -> Result<Vec<Pod>, String> {
             let terminating = !p["metadata"]["deletionTimestamp"].is_null();
             Pod {
                 name: text(p, &["metadata", "name"]),
+                namespace: text(p, &["metadata", "namespace"]),
                 status: if terminating { "Terminating".into() } else { waiting.unwrap_or_else(|| text(p, &["status", "phase"])) },
                 ready: format!("{ready}/{}", containers.len()),
                 restarts,
@@ -72,7 +74,7 @@ pub fn parse_pods(body: &str) -> Result<Vec<Pod>, String> {
             }
         })
         .collect();
-    pods.sort_by(|a, b| a.name.cmp(&b.name));
+    pods.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
     Ok(pods)
 }
 
