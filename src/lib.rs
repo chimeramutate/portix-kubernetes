@@ -10,6 +10,7 @@ mod files;
 mod logs;
 mod sources;
 mod pods;
+mod deployments;
 mod resources;
 mod profiles;
 
@@ -69,6 +70,7 @@ mod extension {
     use crate::resources::{self, ALL, LOGS, OVERVIEW};
 
     use crate::pods::{self, Pod};
+    use crate::deployments::{self, Deployment};
     use crate::profiles::{self, Kind, Profile};
     use crate::{files, logs, sources};
 
@@ -201,6 +203,25 @@ mod extension {
         /// Pods listed lately, by namespace, with when: a log tab switching
         /// back to a namespace within [`FRESH`] seconds picks from these.
         pods_seen: HashMap<String, (i64, Vec<Pod>)>,
+        /// The deployment opened from its table.
+        deployment: Option<OpenDeployment>,
+    }
+
+    /// A deployment's page: what was read, its YAML when shown, and a change
+    /// waiting for the user to confirm it.
+    struct OpenDeployment {
+        /// `namespace/name`.
+        id: String,
+        read: Result<Deployment, String>,
+        yaml: Option<Result<String, String>>,
+        ask: Option<Ask>,
+    }
+
+    /// A change to the cluster, asked first.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Ask {
+        Redeploy,
+        Scale(u64),
     }
 
     /// How long a section listed stays good to show again; Refresh asks anyway.
@@ -391,6 +412,7 @@ mod extension {
             self.pods_of.clear();
             self.seen.clear();
             self.pods_seen.clear();
+            self.deployment = None;
             if self.namespaces.is_empty() {
                 self.load_namespaces();
             }
@@ -515,8 +537,50 @@ mod extension {
             }
         }
 
+        /// kubectl's answer for one deployment, as JSON or YAML.
+        fn one_deployment(&self, ns: &str, name: &str, format: &str) -> Result<String, String> {
+            let (source, ctx) = (self.source(), self.context());
+            kubectl(&source, &["--context", &ctx, "--namespace", ns, "get", "deployment", name, "-o", format])
+        }
+
+        /// A deployment's page, by `namespace/name`, read again.
+        fn open_deployment(&mut self, id: &str) {
+            let Some((ns, name)) = id.split_once('/') else { return };
+            let read = self.one_deployment(ns, name, "json").and_then(|b| deployments::parse(&b));
+            self.pods_for(ns);
+            self.deployment = Some(OpenDeployment { id: id.to_owned(), read, yaml: None, ask: None });
+        }
+
+        /// The change the user confirmed, then the page read again.
+        fn change_deployment(&mut self) {
+            let Some(open) = &self.deployment else { return };
+            let (Some(ask), Some((ns, name))) = (open.ask, open.id.split_once('/')) else { return };
+            let (id, ns, name) = (open.id.clone(), ns.to_owned(), name.to_owned());
+            let (source, ctx) = (self.source(), self.context());
+            let count = match ask {
+                Ask::Scale(n) => n.to_string(),
+                Ask::Redeploy => String::new(),
+            };
+            let mut args = vec!["--context", &ctx, "--namespace", &ns];
+            match ask {
+                Ask::Redeploy => args.extend(["rollout", "restart", "deployment", &name]),
+                Ask::Scale(_) => args.extend(["scale", "deployment", &name, "--replicas", &count]),
+            }
+            self.notice = Some(match (kubectl(&source, &args), ask) {
+                (Ok(_), Ask::Redeploy) => format!("Redeployed {name}: its pods are replaced one by one."),
+                (Ok(_), Ask::Scale(n)) => format!("Scaled {name} to {n} pods."),
+                (Err(e), _) => e,
+            });
+            // What was listed before the change is not true any more.
+            self.seen.retain(|(section, _), _| section != "deployments" && section != "pods" && section != OVERVIEW);
+            self.pods_seen.remove(&ns);
+            self.pods_of.clear();
+            self.open_deployment(&id);
+        }
+
         fn open_section(&mut self, section: &str) {
             if resources::known(section) {
+                self.deployment = None;
                 self.section = section.to_owned();
                 self.show_section();
             }
@@ -758,7 +822,7 @@ mod extension {
         fn notice(&self, parts: &mut Vec<Node>) {
             if let Some(n) = &self.notice {
                 // Done messages read quietly; anything else is why something failed.
-                let done = ["Saved ", "Removed ", "Logged in again"].iter().any(|d| n.starts_with(d));
+                let done = ["Saved ", "Removed ", "Logged in again", "Redeployed ", "Scaled "].iter().any(|d| n.starts_with(d));
                 parts.push(Node::text(n.clone(), if done { TextStyle::Muted } else { TextStyle::Error }));
             }
         }
@@ -874,6 +938,7 @@ mod extension {
             match self.section.as_str() {
                 OVERVIEW => self.overview_view(&mut parts),
                 LOGS => self.logs_view(&mut parts),
+                _ if self.deployment.is_some() => self.deployment_view(&mut parts),
                 _ => self.listing_view(&mut parts),
             }
             parts
@@ -908,6 +973,66 @@ mod extension {
                     parts.push(Node::Table { id: "warnings".into(), columns, rows: rows.clone(), selected: None, search: None });
                 }
                 Err(_) => {}
+            }
+        }
+
+        /// A deployment: its counts and images, a change to confirm, its
+        /// conditions and pods, and its YAML when asked.
+        fn deployment_view(&self, parts: &mut Vec<Node>) {
+            let Some(open) = &self.deployment else { return };
+            let name = open.id.split_once('/').map_or(open.id.as_str(), |(_, n)| n);
+            let yaml_label = if open.yaml.is_some() { "Hide YAML" } else { "YAML" };
+            parts.push(Node::row(vec![
+                Node::Button { id: "deployment-back".into(), label: "← Deployments".into(), primary: false },
+                Node::Button { id: "deployment-yaml".into(), label: yaml_label.into(), primary: false },
+                Node::Button { id: "redeploy".into(), label: "Redeploy".into(), primary: false },
+            ]));
+            let d = match &open.read {
+                Ok(d) => d,
+                Err(e) => {
+                    parts.push(Node::text(name, TextStyle::Title));
+                    parts.push(Node::text(e.clone(), TextStyle::Error));
+                    return;
+                }
+            };
+            let healthy = d.ready == d.replicas && d.available == d.replicas;
+            parts.push(Node::text(d.name.clone(), TextStyle::Title));
+            parts.push(Node::text(
+                format!("{}/{} ready · {} up to date · {} available · {} · {} old · {}", d.ready, d.replicas, d.updated, d.available, d.strategy, pods::age(&d.created, now()), d.namespace),
+                if healthy { TextStyle::Muted } else { TextStyle::Error },
+            ));
+            for (container, image) in &d.images {
+                parts.push(Node::text(format!("{container}: {image}"), TextStyle::Mono));
+            }
+            match open.ask {
+                Some(ask) => {
+                    let (question, button) = match ask {
+                        Ask::Redeploy => (format!("Redeploy {}? Its pods are replaced one by one, so it keeps serving while they start.", d.name), "Redeploy"),
+                        Ask::Scale(0) => (format!("Scale {} from {} to 0 pods? It stops serving until it is scaled up again.", d.name, d.replicas), "Scale to 0"),
+                        Ask::Scale(n) => (format!("Scale {} from {} to {n} pods?", d.name, d.replicas), "Scale"),
+                    };
+                    parts.push(Node::text(question, TextStyle::Title));
+                    parts.push(Node::row(vec![Node::Button { id: "confirm".into(), label: button.into(), primary: true }, Node::Button { id: "cancel-ask".into(), label: "Cancel".into(), primary: false }]));
+                }
+                None => parts.push(Node::Form {
+                    id: "scale".into(),
+                    fields: vec![Field { name: "replicas".into(), label: "Pods".into(), placeholder: d.replicas.to_string(), secret: false }],
+                    submit: "Scale".into(),
+                }),
+            }
+            match &open.yaml {
+                Some(Ok(yaml)) => parts.push(Node::Log { text: yaml.clone(), lines: Vec::new(), columns: Vec::new(), follow: None }),
+                Some(Err(e)) => parts.push(Node::text(e.clone(), TextStyle::Error)),
+                None => {
+                    if !d.conditions.is_empty() {
+                        parts.push(Node::text("Conditions", TextStyle::Title));
+                        parts.push(Node::Table { id: "conditions".into(), columns: ["Type", "Status", "Reason", "Message"].map(String::from).to_vec(), rows: d.condition_rows(), selected: None, search: None });
+                    }
+                    let owned: Vec<Pod> = self.pods.iter().filter(|p| d.owns(p)).cloned().collect();
+                    parts.push(Node::row(vec![Node::text("Pods", TextStyle::Title), Node::text(format!("{} · click a pod for its log", owned.len()), TextStyle::Muted)]));
+                    let table = resources::pod_table(&owned, now(), false);
+                    parts.push(Node::Table { id: "deployment-pods".into(), columns: table.columns, rows: table.rows, selected: None, search: None });
+                }
             }
         }
 
@@ -1076,6 +1201,12 @@ mod extension {
                     }
                     "refresh" => {
                         s.load_namespaces();
+                        if let Some(id) = s.deployment.as_ref().map(|o| o.id.clone()) {
+                            s.pods_of.clear();
+                            s.pods_seen.clear();
+                            s.open_deployment(&id);
+                            return;
+                        }
                         s.load_section();
                         if s.section == LOGS {
                             s.load_logs();
@@ -1104,6 +1235,7 @@ mod extension {
                     // A namespace narrows the section; in the logs, the open tab reads it.
                     "namespace" => {
                         s.namespace = Some(value);
+                        s.deployment = None;
                         if s.section == LOGS {
                             let ns = s.log_ns();
                             s.show_all(ns);
@@ -1114,6 +1246,41 @@ mod extension {
                     "nav" | "overview" => s.open_section(&value),
                     "log-namespace" => s.show_all(value),
                     "resources" if s.section == "pods" => s.open_pod(&value, true),
+                    "resources" if s.section == "deployments" => s.open_deployment(&value),
+                    "deployment-pods" => s.open_pod(&value, true),
+                    "deployment-back" => {
+                        s.deployment = None;
+                        s.show_section();
+                    }
+                    "deployment-yaml" => {
+                        let shown = s.deployment.as_ref().is_some_and(|o| o.yaml.is_some());
+                        let yaml = match s.deployment.as_ref().and_then(|o| o.id.split_once('/')) {
+                            Some((ns, name)) if !shown => Some(s.one_deployment(ns, name, "yaml")),
+                            _ => None,
+                        };
+                        if let Some(o) = &mut s.deployment {
+                            o.yaml = yaml;
+                        }
+                    }
+                    "redeploy" => {
+                        if let Some(o) = &mut s.deployment {
+                            o.ask = Some(Ask::Redeploy);
+                        }
+                    }
+                    "scale" => match deployments::replicas(&field(&value, "replicas")) {
+                        Ok(n) => {
+                            if let Some(o) = &mut s.deployment {
+                                o.ask = Some(Ask::Scale(n));
+                            }
+                        }
+                        Err(e) => s.notice = Some(e),
+                    },
+                    "confirm" => s.change_deployment(),
+                    "cancel-ask" => {
+                        if let Some(o) = &mut s.deployment {
+                            o.ask = None;
+                        }
+                    }
                     "pod" => {
                         let ns = s.tab().map(|t| t.namespace.clone()).unwrap_or_default();
                         if value == ALL_PODS { s.show_all(ns) } else { s.open_pod(&format!("{ns}/{value}"), false) }
