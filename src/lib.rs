@@ -505,7 +505,7 @@ mod extension {
         fn side(&self, now: i64) -> Vec<Node> {
             let name = self.target.as_ref().map(Target::name).unwrap_or_default();
             let mut parts = vec![
-                Node::Button { id: "back".into(), label: "← Servers".into(), primary: false },
+                Node::row(vec![Node::Button { id: "back".into(), label: "← Servers".into(), primary: false }, Node::Button { id: "refresh".into(), label: "Refresh".into(), primary: false }]),
                 Node::text(name, TextStyle::Title),
                 Node::Select { id: "context".into(), label: "Context".into(), options: self.contexts.iter().map(|c| c.name.clone()).collect(), selected: self.context.clone() },
                 Node::Select { id: "namespace".into(), label: "Namespace".into(), options: self.namespaces.clone(), selected: self.namespace.clone() },
@@ -527,6 +527,9 @@ mod extension {
                     selected: self.pod.clone(),
                     search: Some("Search pods".into()),
                 });
+            }
+            if self.saved_profile().is_some() {
+                parts.push(Node::Button { id: "remove".into(), label: "Remove connection".into(), primary: false });
             }
             parts
         }
@@ -570,12 +573,7 @@ mod extension {
         fn main(&self, now: i64) -> Vec<Node> {
             let mut parts = Vec::new();
             self.notice(&mut parts);
-            let mut head = vec![Node::Button { id: "refresh".into(), label: "Refresh".into(), primary: false }];
-            if self.saved_profile().is_some() {
-                head.push(Node::Button { id: "remove".into(), label: "Remove connection".into(), primary: false });
-            }
             let Some(pod) = self.pod.as_ref().and_then(|n| self.pods.iter().find(|p| &p.name == n)) else {
-                parts.push(Node::row(head));
                 parts.push(Node::Empty { title: "Pick a pod".into(), text: "Its log shows here. Search the list at the left to find one.".into() });
                 return parts;
             };
@@ -584,8 +582,7 @@ mod extension {
                 Status::Ok => TextStyle::Muted,
                 _ => TextStyle::Error,
             };
-            head.insert(0, Node::text(pod.name.clone(), TextStyle::Mono));
-            parts.push(Node::row(head));
+            parts.push(Node::text(pod.name.clone(), TextStyle::Title));
             parts.push(Node::text(format!("{} · ready {} · {} restarts · {age} old", pod.status, pod.ready, pod.restarts), status));
             parts.push(Node::row(vec![
                 Node::Select { id: "container".into(), label: "Container".into(), options: pod.containers.clone(), selected: self.container.clone() },
