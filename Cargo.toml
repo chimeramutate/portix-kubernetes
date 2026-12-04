@@ -10,7 +10,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-portix-extension = { git = "https://github.com/chimeramutate/portix-extension", rev = "0f039c8ae2abf2e0d9a8a1d82542dbe4ebe7986c", default-features = false, features = ["guest"] }
+portix-extension = { git = "https://github.com/chimeramutate/portix-extension", rev = "85c218bbfeb734f6c551fe36ae5c3a7ed7eb6d11", default-features = false, features = ["guest"] }
 serde_json = "1"
 
 [profile.release]
