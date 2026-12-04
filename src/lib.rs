@@ -205,6 +205,10 @@ mod extension {
         pods_seen: HashMap<String, (i64, Vec<Pod>)>,
         /// The deployment opened from its table.
         deployment: Option<OpenDeployment>,
+        /// Deployments ticked in their table (`namespace/name`), to redeploy together.
+        checked: Vec<String>,
+        /// The ticked deployments' redeploy, waiting to be confirmed.
+        ask_checked: bool,
     }
 
     /// A deployment's page: what was read, its YAML when shown, and a change
@@ -213,8 +217,12 @@ mod extension {
         /// `namespace/name`.
         id: String,
         read: Result<Deployment, String>,
+        /// The Services and Ingresses that reach its pods.
+        routes: Vec<deployments::Route>,
         yaml: Option<Result<String, String>>,
         ask: Option<Ask>,
+        /// The number of pods being picked with − and +, before Scale.
+        target: Option<u64>,
     }
 
     /// A change to the cluster, asked first.
@@ -546,9 +554,17 @@ mod extension {
         /// A deployment's page, by `namespace/name`, read again.
         fn open_deployment(&mut self, id: &str) {
             let Some((ns, name)) = id.split_once('/') else { return };
-            let read = self.one_deployment(ns, name, "json").and_then(|b| deployments::parse(&b));
+            // The deployment and what may reach it, asked together.
+            let (source, ctx) = (self.source(), self.context());
+            let with_context = |args: Vec<String>| ["--context".to_owned(), ctx.clone()].into_iter().chain(args).collect::<Vec<_>>();
+            let one = ["--namespace", ns, "get", "deployment", name, "-o", "json"].map(String::from).to_vec();
+            let mut answers = kubectl_all(&source, vec![with_context(one), with_context(resources::args("services", ns)), with_context(resources::args("ingresses", ns))]).into_iter();
+            let read = answers.next().unwrap_or_else(|| Err("Nothing ran.".into())).and_then(|b| deployments::parse(&b));
+            let services = answers.next().and_then(Result::ok).unwrap_or_default();
+            let ingresses = answers.next().and_then(Result::ok).unwrap_or_default();
+            let routes = read.as_ref().map(|d| deployments::routes(&d.pod_labels, &services, &ingresses)).unwrap_or_default();
             self.pods_for(ns);
-            self.deployment = Some(OpenDeployment { id: id.to_owned(), read, yaml: None, ask: None });
+            self.deployment = Some(OpenDeployment { id: id.to_owned(), read, routes, yaml: None, ask: None, target: None });
         }
 
         /// The change the user confirmed, then the page read again.
@@ -578,9 +594,33 @@ mod extension {
             self.open_deployment(&id);
         }
 
+        /// The ticked deployments redeployed together, once confirmed.
+        fn redeploy_checked(&mut self) {
+            let (source, ctx) = (self.source(), self.context());
+            let ids = std::mem::take(&mut self.checked);
+            self.ask_checked = false;
+            let calls = ids
+                .iter()
+                .filter_map(|id| id.split_once('/'))
+                .map(|(ns, name)| ["--context", &ctx, "--namespace", ns, "rollout", "restart", "deployment", name].map(String::from).to_vec())
+                .collect();
+            let answers = kubectl_all(&source, calls);
+            let failed: Vec<String> = ids.iter().zip(&answers).filter_map(|(id, a)| a.as_ref().err().map(|e| format!("{id}: {e}"))).collect();
+            self.notice = Some(match failed.len() {
+                0 => format!("Redeployed {} deployments: their pods are replaced one by one.", ids.len()),
+                n => format!("{n} of {} could not be redeployed. {}", ids.len(), failed.join(" · ")),
+            });
+            self.seen.retain(|(section, _), _| section != "deployments" && section != "pods" && section != OVERVIEW);
+            self.pods_seen.clear();
+            self.pods_of.clear();
+            self.load_section();
+        }
+
         fn open_section(&mut self, section: &str) {
             if resources::known(section) {
                 self.deployment = None;
+                self.checked.clear();
+                self.ask_checked = false;
                 self.section = section.to_owned();
                 self.show_section();
             }
@@ -970,20 +1010,21 @@ mod extension {
                     if self.ns() == ALL {
                         columns.push("Namespace".into());
                     }
-                    parts.push(Node::Table { id: "warnings".into(), columns, rows: rows.clone(), selected: None, search: None });
+                    parts.push(Node::Table { id: "warnings".into(), columns, rows: rows.clone(), selected: None, search: None, checked: None });
                 }
                 Err(_) => {}
             }
         }
 
-        /// A deployment: its counts and images, a change to confirm, its
-        /// conditions and pods, and its YAML when asked.
+        /// A deployment: its counts, how it rolls out and how many pods it
+        /// runs (− and +), a change to confirm, then its containers, where it
+        /// is reached, its conditions and pods, or its YAML when asked.
         fn deployment_view(&self, parts: &mut Vec<Node>) {
             let Some(open) = &self.deployment else { return };
             let name = open.id.split_once('/').map_or(open.id.as_str(), |(_, n)| n);
             let yaml_label = if open.yaml.is_some() { "Hide YAML" } else { "YAML" };
             parts.push(Node::row(vec![
-                Node::Button { id: "deployment-back".into(), label: "← Deployments".into(), primary: false },
+                Node::Button { id: "deployment-back".into(), label: "\u{2190} Deployments".into(), primary: false },
                 Node::Button { id: "deployment-yaml".into(), label: yaml_label.into(), primary: false },
                 Node::Button { id: "redeploy".into(), label: "Redeploy".into(), primary: false },
             ]));
@@ -998,12 +1039,21 @@ mod extension {
             let healthy = d.ready == d.replicas && d.available == d.replicas;
             parts.push(Node::text(d.name.clone(), TextStyle::Title));
             parts.push(Node::text(
-                format!("{}/{} ready · {} up to date · {} available · {} · {} old · {}", d.ready, d.replicas, d.updated, d.available, d.strategy, pods::age(&d.created, now()), d.namespace),
+                format!("{}/{} ready \u{b7} {} up to date \u{b7} {} available \u{b7} {}", d.ready, d.replicas, d.updated, d.available, d.namespace),
                 if healthy { TextStyle::Muted } else { TextStyle::Error },
             ));
-            for (container, image) in &d.images {
-                parts.push(Node::text(format!("{container}: {image}"), TextStyle::Mono));
+            let mut rollout = vec![d.strategy.clone()];
+            if !d.surge.is_empty() {
+                rollout.push(format!("max surge {}", d.surge));
             }
+            if !d.unavailable.is_empty() {
+                rollout.push(format!("max unavailable {}", d.unavailable));
+            }
+            if !d.revision.is_empty() {
+                rollout.push(format!("revision {}", d.revision));
+            }
+            rollout.push(format!("{} old", pods::age(&d.created, now())));
+            parts.push(Node::text(rollout.join(" \u{b7} "), TextStyle::Muted));
             match open.ask {
                 Some(ask) => {
                     let (question, button) = match ask {
@@ -1014,24 +1064,53 @@ mod extension {
                     parts.push(Node::text(question, TextStyle::Title));
                     parts.push(Node::row(vec![Node::Button { id: "confirm".into(), label: button.into(), primary: true }, Node::Button { id: "cancel-ask".into(), label: "Cancel".into(), primary: false }]));
                 }
-                None => parts.push(Node::Form {
-                    id: "scale".into(),
-                    fields: vec![Field { name: "replicas".into(), label: "Pods".into(), placeholder: d.replicas.to_string(), secret: false }],
-                    submit: "Scale".into(),
-                }),
+                None => {
+                    // − and + pick the number; Scale asks before changing it.
+                    let target = open.target.unwrap_or(d.replicas);
+                    let mut stepper = vec![
+                        Node::text("Pods", TextStyle::Muted),
+                        Node::Button { id: "scale-down".into(), label: "\u{2212}".into(), primary: false },
+                        Node::text(target.to_string(), TextStyle::Title),
+                        Node::Button { id: "scale-up".into(), label: "+".into(), primary: false },
+                    ];
+                    if target != d.replicas {
+                        stepper.push(Node::Button { id: "scale-apply".into(), label: format!("Scale to {target}"), primary: true });
+                        stepper.push(Node::Button { id: "scale-reset".into(), label: "Reset".into(), primary: false });
+                    }
+                    parts.push(Node::row(stepper));
+                }
             }
             match &open.yaml {
                 Some(Ok(yaml)) => parts.push(Node::Log { text: yaml.clone(), lines: Vec::new(), columns: Vec::new(), follow: None }),
                 Some(Err(e)) => parts.push(Node::text(e.clone(), TextStyle::Error)),
                 None => {
+                    parts.push(Node::text("Containers", TextStyle::Title));
+                    let rows = d
+                        .containers
+                        .iter()
+                        .map(|c| Row { id: c.name.clone(), cells: vec![c.name.clone(), c.image.clone(), c.ports.join(", "), c.requests.clone(), c.limits.clone(), c.probes.clone()], status: None })
+                        .collect();
+                    parts.push(Node::Table { id: "containers".into(), columns: ["Name", "Image", "Ports", "Requests", "Limits", "Probes"].map(String::from).to_vec(), rows, selected: None, search: None, checked: None });
+                    parts.push(Node::text("Reached at", TextStyle::Title));
+                    if open.routes.is_empty() {
+                        parts.push(Node::text("No Service selects these pods, so they are reached only by their own addresses.", TextStyle::Muted));
+                    } else {
+                        let rows = open
+                            .routes
+                            .iter()
+                            .enumerate()
+                            .map(|(i, r)| Row { id: i.to_string(), cells: vec![r.what.clone(), r.kind.clone(), r.address.clone(), r.ports.clone()], status: None })
+                            .collect();
+                        parts.push(Node::Table { id: "routes".into(), columns: ["Name", "Type", "Address", "Ports"].map(String::from).to_vec(), rows, selected: None, search: None, checked: None });
+                    }
                     if !d.conditions.is_empty() {
                         parts.push(Node::text("Conditions", TextStyle::Title));
-                        parts.push(Node::Table { id: "conditions".into(), columns: ["Type", "Status", "Reason", "Message"].map(String::from).to_vec(), rows: d.condition_rows(), selected: None, search: None });
+                        parts.push(Node::Table { id: "conditions".into(), columns: ["Type", "Status", "Reason", "Message"].map(String::from).to_vec(), rows: d.condition_rows(), selected: None, search: None, checked: None });
                     }
                     let owned: Vec<Pod> = self.pods.iter().filter(|p| d.owns(p)).cloned().collect();
-                    parts.push(Node::row(vec![Node::text("Pods", TextStyle::Title), Node::text(format!("{} · click a pod for its log", owned.len()), TextStyle::Muted)]));
+                    parts.push(Node::row(vec![Node::text("Pods", TextStyle::Title), Node::text(format!("{} \u{b7} click a pod for its log", owned.len()), TextStyle::Muted)]));
                     let table = resources::pod_table(&owned, now(), false);
-                    parts.push(Node::Table { id: "deployment-pods".into(), columns: table.columns, rows: table.rows, selected: None, search: None });
+                    parts.push(Node::Table { id: "deployment-pods".into(), columns: table.columns, rows: table.rows, selected: None, search: None, checked: None });
                 }
             }
         }
@@ -1047,9 +1126,35 @@ mod extension {
                 }
                 Some(Ok(t)) if t.rows.is_empty() => parts.push(Node::Empty { title: format!("No {label}"), text: format!("There are none in {scope}.") }),
                 Some(Ok(t)) => {
-                    let hint = if self.section == "pods" { " · click a pod for its log" } else { "" };
+                    let deploys = self.section == "deployments";
+                    let hint = match self.section.as_str() {
+                        "pods" => " · click a pod for its log",
+                        "deployments" => " · click one for its page, tick some to redeploy them together",
+                        _ => "",
+                    };
                     parts.push(Node::row(vec![Node::text(label, TextStyle::Title), Node::text(format!("{} in {scope}{hint}", t.rows.len()), TextStyle::Muted)]));
-                    parts.push(Node::Table { id: "resources".into(), columns: t.columns.clone(), rows: t.rows.clone(), selected: None, search: Some(format!("Search {label}")) });
+                    if deploys && !self.checked.is_empty() {
+                        let n = self.checked.len();
+                        let names: Vec<&str> = self.checked.iter().map(|id| id.split_once('/').map_or(id.as_str(), |(_, n)| n)).collect();
+                        if self.ask_checked {
+                            parts.push(Node::text(format!("Redeploy {n} deployments? Their pods are replaced one by one: {}.", names.join(", ")), TextStyle::Title));
+                            parts.push(Node::row(vec![Node::Button { id: "confirm-checked".into(), label: format!("Redeploy {n}"), primary: true }, Node::Button { id: "cancel-checked".into(), label: "Cancel".into(), primary: false }]));
+                        } else {
+                            parts.push(Node::row(vec![
+                                Node::text(format!("{n} selected"), TextStyle::Body),
+                                Node::Button { id: "redeploy-checked".into(), label: format!("Redeploy {n}"), primary: true },
+                                Node::Button { id: "clear-checked".into(), label: "Clear".into(), primary: false },
+                            ]));
+                        }
+                    }
+                    parts.push(Node::Table {
+                        id: "resources".into(),
+                        columns: t.columns.clone(),
+                        rows: t.rows.clone(),
+                        selected: None,
+                        search: Some(format!("Search {label}")),
+                        checked: deploys.then(|| self.checked.clone()),
+                    });
                 }
             }
         }
@@ -1236,6 +1341,8 @@ mod extension {
                     "namespace" => {
                         s.namespace = Some(value);
                         s.deployment = None;
+                        s.checked.clear();
+                        s.ask_checked = false;
                         if s.section == LOGS {
                             let ns = s.log_ns();
                             s.show_all(ns);
@@ -1267,15 +1374,42 @@ mod extension {
                             o.ask = Some(Ask::Redeploy);
                         }
                     }
-                    "scale" => match deployments::replicas(&field(&value, "replicas")) {
-                        Ok(n) => {
-                            if let Some(o) = &mut s.deployment {
-                                o.ask = Some(Ask::Scale(n));
-                            }
-                        }
-                        Err(e) => s.notice = Some(e),
-                    },
                     "confirm" => s.change_deployment(),
+                    "scale-down" | "scale-up" => {
+                        if let Some(o) = &mut s.deployment {
+                            let now = o.target.or(o.read.as_ref().ok().map(|d| d.replicas)).unwrap_or(0);
+                            o.target = Some(if id == "scale-up" { (now + 1).min(100) } else { now.saturating_sub(1) });
+                        }
+                    }
+                    "scale-reset" => {
+                        if let Some(o) = &mut s.deployment {
+                            o.target = None;
+                        }
+                    }
+                    "scale-apply" => {
+                        if let Some(o) = &mut s.deployment {
+                            o.ask = o.target.map(Ask::Scale);
+                        }
+                    }
+                    // A tick toggles one deployment; the heading's, all or none.
+                    "resources-check" if s.section == "deployments" => {
+                        let all: Vec<String> = s.listing.as_ref().and_then(|l| l.as_ref().ok()).map(|t| t.rows.iter().map(|r| r.id.clone()).collect()).unwrap_or_default();
+                        if value.is_empty() {
+                            s.checked = if s.checked.len() == all.len() { Vec::new() } else { all };
+                        } else if let Some(at) = s.checked.iter().position(|c| *c == value) {
+                            s.checked.remove(at);
+                        } else if all.contains(&value) {
+                            s.checked.push(value);
+                        }
+                        s.ask_checked = false;
+                    }
+                    "redeploy-checked" => s.ask_checked = !s.checked.is_empty(),
+                    "cancel-checked" => s.ask_checked = false,
+                    "clear-checked" => {
+                        s.checked.clear();
+                        s.ask_checked = false;
+                    }
+                    "confirm-checked" if s.ask_checked => s.redeploy_checked(),
                     "cancel-ask" => {
                         if let Some(o) = &mut s.deployment {
                             o.ask = None;

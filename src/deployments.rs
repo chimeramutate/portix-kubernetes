@@ -20,10 +20,74 @@ pub struct Deployment {
     pub strategy: String,
     /// Each container: (name, image).
     pub images: Vec<(String, String)>,
+    /// Each container, as the containers table shows it.
+    pub containers: Vec<Container>,
+    /// The labels its pods are made with: what a Service selects.
+    pub pod_labels: Vec<(String, String)>,
+    /// How a rolling update goes: max surge and max unavailable, if set.
+    pub surge: String,
+    pub unavailable: String,
+    /// The rollout number, from `deployment.kubernetes.io/revision`.
+    pub revision: String,
     /// The labels its pods carry: `spec.selector.matchLabels`.
     pub selector: Vec<(String, String)>,
     /// Available, Progressing…: (type, status, reason, message).
     pub conditions: Vec<(String, String, String, String)>,
+}
+
+/// A container of the pod template, in words.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Container {
+    pub name: String,
+    pub image: String,
+    /// `8080/TCP`, or `http 8080/TCP` with its name.
+    pub ports: Vec<String>,
+    /// `cpu 100m · memory 128Mi`.
+    pub requests: String,
+    pub limits: String,
+    /// `ready: GET /health :8080 · live: TCP :8080`.
+    pub probes: String,
+}
+
+fn container(c: &Value) -> Container {
+    let amounts = |v: &Value| v.as_object().map(|m| m.iter().map(|(k, v)| format!("{k} {}", v.as_str().map_or_else(|| v.to_string(), str::to_owned))).collect::<Vec<_>>().join(" · ")).unwrap_or_default();
+    let probe = |label: &str, p: &Value| -> Option<String> {
+        if p.is_null() {
+            return None;
+        }
+        let port = |v: &Value| v.as_u64().map_or_else(|| v.as_str().unwrap_or_default().to_owned(), |n| n.to_string());
+        let how = if !p["httpGet"].is_null() {
+            format!("GET {} :{}", p["httpGet"]["path"].as_str().unwrap_or("/"), port(&p["httpGet"]["port"]))
+        } else if !p["tcpSocket"].is_null() {
+            format!("TCP :{}", port(&p["tcpSocket"]["port"]))
+        } else if !p["grpc"].is_null() {
+            format!("gRPC :{}", port(&p["grpc"]["port"]))
+        } else {
+            "command".into()
+        };
+        Some(format!("{label}: {how}"))
+    };
+    Container {
+        name: text(c, &["name"]),
+        image: text(c, &["image"]),
+        ports: c["ports"]
+            .as_array()
+            .map(|ps| {
+                ps.iter()
+                    .map(|p| {
+                        let at = format!("{}/{}", p["containerPort"].as_u64().unwrap_or(0), p["protocol"].as_str().unwrap_or("TCP"));
+                        match p["name"].as_str() {
+                            Some(n) => format!("{n} {at}"),
+                            None => at,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        requests: amounts(&c["resources"]["requests"]),
+        limits: amounts(&c["resources"]["limits"]),
+        probes: [probe("ready", &c["readinessProbe"]), probe("live", &c["livenessProbe"]), probe("start", &c["startupProbe"])].into_iter().flatten().collect::<Vec<_>>().join(" · "),
+    }
 }
 
 /// `kubectl get deployment NAME -o json` into a deployment.
@@ -41,12 +105,93 @@ pub fn parse(body: &str) -> Result<Deployment, String> {
         available: n(&["status", "availableReplicas"]),
         strategy: text(&d, &["spec", "strategy", "type"]),
         images: d["spec"]["template"]["spec"]["containers"].as_array().map(|cs| cs.iter().map(|c| (text(c, &["name"]), text(c, &["image"]))).collect()).unwrap_or_default(),
+        containers: d["spec"]["template"]["spec"]["containers"].as_array().map(|cs| cs.iter().map(container).collect()).unwrap_or_default(),
+        pod_labels: pairs(&d["spec"]["template"]["metadata"]["labels"]),
+        surge: value_text(&d["spec"]["strategy"]["rollingUpdate"]["maxSurge"]),
+        unavailable: value_text(&d["spec"]["strategy"]["rollingUpdate"]["maxUnavailable"]),
+        revision: text(&d, &["metadata", "annotations", "deployment.kubernetes.io/revision"]),
         selector: pairs(&d["spec"]["selector"]["matchLabels"]),
         conditions: d["status"]["conditions"]
             .as_array()
             .map(|cs| cs.iter().map(|c| (text(c, &["type"]), text(c, &["status"]), text(c, &["reason"]), text(c, &["message"]))).collect())
             .unwrap_or_default(),
     })
+}
+
+/// A number or text value as text; nothing for null.
+fn value_text(v: &Value) -> String {
+    v.as_str().map_or_else(|| v.as_u64().map(|n| n.to_string()).unwrap_or_default(), str::to_owned)
+}
+
+/// Where a deployment's pods are reached: a Service that selects them, or
+/// an Ingress rule that sends to such a Service.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Route {
+    /// `Service web` or `Ingress shop`.
+    pub what: String,
+    /// ClusterIP, NodePort, LoadBalancer, or the host for an ingress.
+    pub kind: String,
+    /// The cluster IP, the load balancer's address, or `https://host/path`.
+    pub address: String,
+    /// `80 → 8080/TCP`, with `node 30080` for a NodePort.
+    pub ports: String,
+}
+
+/// The Services (a ServiceList body) that select pods with `labels`, and
+/// the Ingress rules (an IngressList body) that send to them.
+pub fn routes(labels: &[(String, String)], services: &str, ingresses: &str) -> Vec<Route> {
+    let list = |body: &str| serde_json::from_str::<Value>(body).ok().and_then(|v| v["items"].as_array().cloned()).unwrap_or_default();
+    let mut out = Vec::new();
+    let mut names = Vec::new();
+    for s in list(services) {
+        let selector = s["spec"]["selector"].as_object().cloned().unwrap_or_default();
+        if selector.is_empty() || !selector.iter().all(|(k, v)| labels.iter().any(|(lk, lv)| lk == k && Some(lv.as_str()) == v.as_str())) {
+            continue;
+        }
+        let name = text(&s, &["metadata", "name"]);
+        let kind = text(&s, &["spec", "type"]);
+        let lb: Vec<String> = s["status"]["loadBalancer"]["ingress"].as_array().map(|a| a.iter().map(|i| i["ip"].as_str().or(i["hostname"].as_str()).unwrap_or_default().to_owned()).collect()).unwrap_or_default();
+        let address = if lb.is_empty() { text(&s, &["spec", "clusterIP"]) } else { lb.join(", ") };
+        let ports = s["spec"]["ports"]
+            .as_array()
+            .map(|ps| {
+                ps.iter()
+                    .map(|p| {
+                        let mut t = format!("{} \u{2192} {}/{}", p["port"].as_u64().unwrap_or(0), value_text(&p["targetPort"]), p["protocol"].as_str().unwrap_or("TCP"));
+                        if let Some(n) = p["nodePort"].as_u64() {
+                            t.push_str(&format!(" (node {n})"));
+                        }
+                        t
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        out.push(Route { what: format!("Service {name}"), kind, address, ports });
+        names.push(name);
+    }
+    for i in list(ingresses) {
+        let name = text(&i, &["metadata", "name"]);
+        let tls = i["spec"]["tls"].as_array().is_some_and(|t| !t.is_empty());
+        for rule in i["spec"]["rules"].as_array().cloned().unwrap_or_default() {
+            let host = rule["host"].as_str().unwrap_or("*").to_owned();
+            for path in rule["http"]["paths"].as_array().cloned().unwrap_or_default() {
+                let svc = text(&path, &["backend", "service", "name"]);
+                if !names.contains(&svc) {
+                    continue;
+                }
+                let port = &path["backend"]["service"]["port"];
+                let port = port["number"].as_u64().map_or_else(|| port["name"].as_str().unwrap_or_default().to_owned(), |n| n.to_string());
+                out.push(Route {
+                    what: format!("Ingress {name}"),
+                    kind: "Ingress".into(),
+                    address: format!("{}://{host}{}", if tls { "https" } else { "http" }, path["path"].as_str().unwrap_or("/")),
+                    ports: format!("\u{2192} {svc}:{port}"),
+                });
+            }
+        }
+    }
+    out
 }
 
 impl Deployment {
@@ -65,14 +210,6 @@ impl Deployment {
                 status: Some(if status == "True" { Status::Ok } else { Status::Warning }),
             })
             .collect()
-    }
-}
-
-/// What a typed number of pods is, if it is one: 0 to 100.
-pub fn replicas(typed: &str) -> Result<u64, String> {
-    match typed.trim().parse::<u64>() {
-        Ok(n) if n <= 100 => Ok(n),
-        _ => Err("Type a number of pods from 0 to 100.".into()),
     }
 }
 
@@ -109,9 +246,31 @@ mod tests {
     }
 
     #[test]
-    fn a_number_of_pods_is_0_to_100() {
-        assert_eq!(replicas(" 5 "), Ok(5));
-        assert_eq!(replicas("0"), Ok(0));
-        assert!(replicas("101").is_err() && replicas("-1").is_err() && replicas("five").is_err());
+    fn containers_read_their_ports_resources_and_probes() {
+        let c: Value = serde_json::from_str(r#"{"name":"web","image":"shop:1.2","ports":[{"name":"http","containerPort":8080,"protocol":"TCP"},{"containerPort":9090}],
+            "resources":{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"memory":"256Mi"}},
+            "readinessProbe":{"httpGet":{"path":"/health","port":8080}},"livenessProbe":{"tcpSocket":{"port":"http"}}}"#).unwrap();
+        let c = container(&c);
+        assert_eq!(c.ports, ["http 8080/TCP", "9090/TCP"]);
+        assert_eq!((c.requests.as_str(), c.limits.as_str()), ("cpu 100m · memory 128Mi", "memory 256Mi"));
+        assert_eq!(c.probes, "ready: GET /health :8080 · live: TCP :http");
+    }
+
+    #[test]
+    fn routes_are_the_services_selecting_its_pods_and_ingresses_to_them() {
+        let labels = vec![("app".to_owned(), "shop".to_owned()), ("tier".to_owned(), "web".to_owned())];
+        let services = r#"{"items":[
+            {"metadata":{"name":"shop"},"spec":{"type":"NodePort","clusterIP":"10.0.0.5","selector":{"app":"shop"},"ports":[{"port":80,"targetPort":8080,"protocol":"TCP","nodePort":30080}]}},
+            {"metadata":{"name":"cart"},"spec":{"type":"ClusterIP","clusterIP":"10.0.0.6","selector":{"app":"cart"},"ports":[{"port":80,"targetPort":"http"}]}},
+            {"metadata":{"name":"lb"},"spec":{"type":"LoadBalancer","selector":{"tier":"web"},"ports":[{"port":443,"targetPort":8443}]},"status":{"loadBalancer":{"ingress":[{"ip":"34.1.2.3"}]}}}]}"#;
+        let ingresses = r#"{"items":[{"metadata":{"name":"shop"},"spec":{"tls":[{}],"rules":[{"host":"shop.example.com","http":{"paths":[
+            {"path":"/","backend":{"service":{"name":"shop","port":{"number":80}}}},
+            {"path":"/cart","backend":{"service":{"name":"cart","port":{"number":80}}}}]}}]}}]}"#;
+        let r = routes(&labels, services, ingresses);
+        assert_eq!(r.iter().map(|r| r.what.as_str()).collect::<Vec<_>>(), ["Service shop", "Service lb", "Ingress shop"]);
+        assert_eq!((r[0].address.as_str(), r[0].ports.as_str()), ("10.0.0.5", "80 \u{2192} 8080/TCP (node 30080)"));
+        assert_eq!(r[1].address, "34.1.2.3");
+        assert_eq!((r[2].address.as_str(), r[2].ports.as_str()), ("https://shop.example.com/", "\u{2192} shop:80"));
+        assert!(routes(&labels, "nope", "").is_empty());
     }
 }
