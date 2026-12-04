@@ -1,6 +1,6 @@
 id = "kubernetes"
 name = "Kubernetes"
-version = "0.1.4"
+version = "0.1.5"
 schema_version = 1
 authors = ["Portix"]
 description = "Browse your clusters: nodes, workloads, network, config, storage, events, and pod logs. From your kubeconfig, kubeconfig files, the SSH servers you allow in their Portix profile, or a Rancher login. Read-only on your clusters: it runs only kubectl commands that read, plus the Rancher login."

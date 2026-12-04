@@ -59,10 +59,18 @@ fn split_prefix(line: &str) -> (&str, &str) {
     }
 }
 
+/// kubectl's RFC 3339 time: `2026-12-04T10:00:01.5Z`, or with the
+/// cluster's offset, `2026-12-04T17:00:01.5+07:00`.
+fn is_stamp(t: &str) -> bool {
+    let b = t.as_bytes();
+    let offset = b.len() >= 6 && matches!(b[b.len() - 6], b'+' | b'-') && b[b.len() - 3] == b':';
+    b.len() >= 20 && b[4] == b'-' && b[10] == b'T' && (t.ends_with('Z') || offset)
+}
+
 /// A line's timestamp, if it has one.
 fn time_of(line: &str) -> Option<&str> {
     let (_, line) = split_prefix(line);
-    line.split_once(' ').map(|(t, _)| t).filter(|t| t.len() >= 20 && t.as_bytes()[4] == b'-' && t.ends_with('Z'))
+    line.split_once(' ').map(|(t, _)| t).filter(|t| is_stamp(t))
 }
 
 /// The lines of kubectl's output in time order: several pods come one pod
@@ -105,8 +113,9 @@ pub fn merge(lines: &mut Vec<String>, new: &str) {
     lines.drain(..extra);
 }
 
-/// The lines as shown: the time (`2026-12-04 09:30:05`), the pod and
-/// container for a namespace's log, the message, and its level.
+/// The lines as shown: kubectl's time (Portix shows it in local time),
+/// the level, the pod and container for a namespace's log, and the
+/// message without the app's own time and level, which have their columns.
 pub fn shown(lines: &[String]) -> Vec<LogLine> {
     lines
         .iter()
@@ -115,39 +124,110 @@ pub fn shown(lines: &[String]) -> Vec<LogLine> {
             // `[pod/web-1/web]` reads as `web-1/web`.
             let source = prefix.get(5..prefix.len().saturating_sub(1)).unwrap_or_default().to_owned();
             let (time, text) = match time_of(l) {
-                Some(t) => (format!("{} {}", &t[..10], &t[11..19]), rest[t.len()..].strip_prefix(' ').unwrap_or(&rest[t.len()..]).to_owned()),
-                None => (String::new(), rest.to_owned()),
+                Some(t) => (t.to_owned(), rest[t.len()..].strip_prefix(' ').unwrap_or(&rest[t.len()..])),
+                None => (String::new(), rest),
             };
-            let status = level(&text);
-            LogLine { time, source, text, status }
+            let text = skip_stamp(text);
+            let (found, text) = match leading_level(text) {
+                Some((found, after)) => (Some(found), after),
+                None => (level(text), text),
+            };
+            let (level, status) = found.map_or((String::new(), None), |(word, s)| (word.to_owned(), Some(s)));
+            LogLine { time, level, source, text: text.to_owned(), status }
         })
         .collect()
 }
 
-/// A line's level, to colour it: a structured one (`level=warn`,
-/// `"level":"error"`, klog's `E1204`) wins; else an error or warning word.
-pub fn level(text: &str) -> Option<Status> {
+/// The text after an app's own time at its start, like
+/// `2026-12-01 10:23:48.813 ` or `2026/08/18 06:25:18.429395 `.
+fn skip_stamp(text: &str) -> &str {
+    let b = text.as_bytes();
+    let digits = |r: std::ops::Range<usize>| b.get(r).is_some_and(|d| d.iter().all(u8::is_ascii_digit));
+    let shape = b.len() >= 19
+        && digits(0..4) && matches!(b[4], b'-' | b'/') && digits(5..7) && b[7] == b[4] && digits(8..10)
+        && matches!(b[10], b' ' | b'T') && digits(11..13) && b[13] == b':' && digits(14..16) && b[16] == b':' && digits(17..19);
+    if !shape {
+        return text;
+    }
+    let mut i = 19;
+    if matches!(b.get(i), Some(b'.' | b',')) {
+        i += 1;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    if b.get(i) == Some(&b'Z') {
+        i += 1;
+    } else if matches!(b.get(i), Some(b'+' | b'-')) && digits(i + 1..i + 3) {
+        i += 3;
+        if b.get(i) == Some(&b':') {
+            i += 1;
+        }
+        if digits(i..i + 2) {
+            i += 2;
+        }
+    }
+    text[i..].trim_start()
+}
+
+/// A level word at the start, alone or in brackets (`[ERROR] `, `WARN: `,
+/// `INF `), and the message after it.
+fn leading_level(text: &str) -> Option<((&'static str, Status), &str)> {
+    let rest = text.strip_prefix('[').map_or(text, str::trim_start);
+    let end = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
+    let found = word_level(&rest[..end].to_ascii_lowercase())?;
+    let mut after = rest[end..].trim_start();
+    if text.starts_with('[') {
+        after = after.strip_prefix(']')?.trim_start();
+    }
+    let after = after.strip_prefix(['-', ':', '|']).unwrap_or(after).trim_start();
+    Some((found, after))
+}
+
+fn word_level(word: &str) -> Option<(&'static str, Status)> {
+    Some(match word {
+        "fatal" | "panic" | "critical" | "crit" | "emerg" | "alert" | "error" | "err" | "eror" => ("ERROR", Status::Error),
+        "warning" | "warn" | "wrn" => ("WARN", Status::Warning),
+        "info" | "inf" | "notice" => ("INFO", Status::Ok),
+        "debug" | "dbg" | "trace" | "trc" => ("DEBUG", Status::Neutral),
+        _ => return None,
+    })
+}
+
+/// A line's level when it does not start with one: a structured one
+/// (`level=warn`, `"level":"error"`, klog's `E1204`, `[INF]`) wins; else an
+/// error or warning word anywhere.
+pub fn level(text: &str) -> Option<(&'static str, Status)> {
     let b = text.as_bytes();
     if b.len() > 5 && b[1..5].iter().all(u8::is_ascii_digit) && b[5] == b' ' {
         match b[0] {
-            b'E' | b'F' => return Some(Status::Error),
-            b'W' => return Some(Status::Warning),
-            b'I' => return None,
+            b'E' | b'F' => return Some(("ERROR", Status::Error)),
+            b'W' => return Some(("WARN", Status::Warning)),
+            b'I' => return Some(("INFO", Status::Ok)),
             _ => {}
         }
     }
     let lower = text.to_ascii_lowercase();
     let words: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    let of = |w: &str| match w {
-        "error" | "err" | "fatal" | "panic" | "critical" | "crit" | "emerg" | "alert" | "exception" | "traceback" => Some(Status::Error),
-        _ if w.ends_with("exception") => Some(Status::Error),
-        "warn" | "warning" => Some(Status::Warning),
-        _ => None,
-    };
     if let Some(w) = words.windows(2).find(|w| matches!(w[0], "level" | "lvl" | "severity" | "loglevel")) {
-        return of(w[1]);
+        return word_level(w[1]);
     }
-    words.iter().find_map(|w| of(w))
+    // A bracketed short level inside the line, like NATS's `[INF]` after its pid.
+    for (open, close) in lower.match_indices('[').filter_map(|(i, _)| Some((i, lower[i..].find(']')? + i))) {
+        if let Some(found) = word_level(lower[open + 1..close].trim()) {
+            return Some(found);
+        }
+    }
+    words.iter().find_map(|w| match *w {
+        "exception" | "traceback" => Some(("ERROR", Status::Error)),
+        _ if w.ends_with("exception") => Some(("ERROR", Status::Error)),
+        w => word_level(w).filter(|(_, s)| matches!(s, Status::Error | Status::Warning)),
+    })
+}
+
+/// kubectl's answer when the namespace has no pod: not a log line.
+pub fn no_pods(text: &str) -> bool {
+    text.trim().starts_with("No resources found")
 }
 
 #[cfg(test)]
@@ -190,7 +270,7 @@ mod tests {
         let lines: Vec<String> = sorted(text).lines().map(str::to_owned).collect();
         let cols: Vec<(String, String, String)> = shown(&lines).into_iter().map(|l| (l.time, l.source, l.text)).collect();
         let t = |a: &str, b: &str, c: &str| (a.to_owned(), b.to_owned(), c.to_owned());
-        assert_eq!(cols, [t("2026-12-04 10:00:01", "api-2/api", "a"), t("2026-12-04 10:00:03", "web-1/web", "c"), t("2026-12-04 10:00:04", "api-2/api", "d"), t("", "", "  at stack"), t("2026-12-04 10:00:05", "web-1/web", "e")]);
+        assert_eq!(cols, [t("2026-12-04T10:00:01Z", "api-2/api", "a"), t("2026-12-04T10:00:03Z", "web-1/web", "c"), t("2026-12-04T10:00:04Z", "api-2/api", "d"), t("", "", "  at stack"), t("2026-12-04T10:00:05Z", "web-1/web", "e")]);
         assert_eq!(last_time(&lines), Some("2026-12-04T10:00:05Z"));
         let mut kept = lines.clone();
         merge(&mut kept, "[pod/web-1/web] 2026-12-04T10:00:05Z e\n[pod/api-2/api] 2026-12-04T10:00:05Z f\n");
@@ -199,24 +279,39 @@ mod tests {
     }
 
     #[test]
-    fn times_are_shown_in_their_column_and_levels_coloured() {
-        let lines = ["2026-12-04T10:00:01.123456789Z GET /health 200".to_string(), "no time".to_string()];
+    fn lines_split_into_time_level_pod_and_message() {
+        let lines = [
+            "[pod/cardless-6vrg/app] 2026-12-01T10:23:48.813727169+07:00 2026-12-01 10:23:48.813 [ERROR] - db down".to_string(),
+            "[pod/nats-0/nats] 2026-08-18T13:25:18.429453945+07:00 [7] 2026/08/18 06:25:18.429395 [INF] ready".to_string(),
+            "2026-12-04T10:00:01.123456789Z GET /health 200".to_string(),
+            "no time".to_string(),
+        ];
         let shown = shown(&lines);
-        assert_eq!((shown[0].time.as_str(), shown[0].source.as_str(), shown[0].text.as_str()), ("2026-12-04 10:00:01", "", "GET /health 200"));
-        assert_eq!((shown[1].time.as_str(), shown[1].text.as_str()), ("", "no time"));
+        let cols = |l: &LogLine| (l.time.clone(), l.level.clone(), l.source.clone(), l.text.clone());
+        let s = String::from;
+        assert_eq!(cols(&shown[0]), (s("2026-12-01T10:23:48.813727169+07:00"), s("ERROR"), s("cardless-6vrg/app"), s("db down")));
+        assert_eq!(shown[0].status, Some(Status::Error));
+        assert_eq!(cols(&shown[1]), (s("2026-08-18T13:25:18.429453945+07:00"), s("INFO"), s("nats-0/nats"), s("[7] 2026/08/18 06:25:18.429395 [INF] ready")));
+        assert_eq!(cols(&shown[2]), (s("2026-12-04T10:00:01.123456789Z"), s(""), s(""), s("GET /health 200")));
+        assert_eq!(cols(&shown[3]), (s(""), s(""), s(""), s("no time")));
+        assert_eq!(last_time(&lines), Some("2026-12-04T10:00:01.123456789Z"));
+        assert_eq!(skip_stamp("2026-12-01T10:23:48,813+0700 WARN: slow"), "WARN: slow");
+        assert_eq!(leading_level("WARN: slow").map(|(l, m)| (l.0, m)), Some(("WARN", "slow")));
+        assert_eq!(leading_level("Warming up"), None);
+        assert_eq!(leading_level("[ INFO] - ok").map(|(l, m)| (l.0, m)), Some(("INFO", "ok")));
+        assert!(no_pods("No resources found in default namespace.\n") && !no_pods("x"));
         for (line, want) in [
-            ("ERROR db: connection refused", Some(Status::Error)),
-            (r#"{"level":"warn","msg":"slow"}"#, Some(Status::Warning)),
-            (r#"{"level":"info","msg":"no error here"}"#, None),
-            ("level=error msg=boom", Some(Status::Error)),
-            ("E1204 10:00:01.1 1 x.go:1] failed", Some(Status::Error)),
-            ("W1204 10:00:01.1 1 x.go:1] slow", Some(Status::Warning)),
-            ("java.lang.NullPointerException: x", Some(Status::Error)),
-            ("[WARNING] disk 91% full", Some(Status::Warning)),
+            (r#"{"level":"warn","msg":"slow"}"#, Some("WARN")),
+            (r#"{"level":"info","msg":"no error here"}"#, Some("INFO")),
+            ("level=error msg=boom", Some("ERROR")),
+            ("E1204 10:00:01.1 1 x.go:1] failed", Some("ERROR")),
+            ("W1204 10:00:01.1 1 x.go:1] slow", Some("WARN")),
+            ("java.lang.NullPointerException: x", Some("ERROR")),
+            ("disk [WARNING] 91% full", Some("WARN")),
             ("GET /health 200", None),
             ("errors=0 warnings=0", None),
         ] {
-            assert_eq!(level(line), want, "{line}");
+            assert_eq!(level(line).map(|l| l.0), want, "{line}");
         }
     }
 }

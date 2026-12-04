@@ -353,9 +353,15 @@ mod extension {
             self.namespace.clone().unwrap_or_else(|| ALL.into())
         }
 
-        /// The namespace a new log tab reads: every namespace is too many.
+        /// The namespace a new log tab reads: every namespace is too many,
+        /// so then the first one with pods that is not the cluster's own.
         fn log_ns(&self) -> String {
-            Some(self.ns()).filter(|n| n != ALL).unwrap_or_else(|| "default".into())
+            let ns = self.ns();
+            if ns != ALL {
+                return ns;
+            }
+            let system = |n: &str| n.starts_with("kube-") || n.starts_with("cattle-") || n.starts_with("fleet-") || n.ends_with("-system") || n.is_empty();
+            self.pods.iter().map(|p| p.namespace.as_str()).find(|n| !system(n)).unwrap_or("default").to_owned()
         }
 
         /// kubectl's answer listing `kind` in the namespace chosen.
@@ -517,7 +523,7 @@ mod extension {
                 None => args.extend(logs::ALL_PODS_ARGS),
             }
             args.extend(window.iter().map(String::as_str));
-            kubectl(&source, &args).map(|t| logs::sorted(&t))
+            kubectl(&source, &args).map(|t| if logs::no_pods(&t) { String::new() } else { logs::sorted(&t) })
         }
 
         /// The tab's log again, from the time chosen.
@@ -832,11 +838,12 @@ mod extension {
             }
             let mut pods = vec![ALL_PODS.to_owned()];
             pods.extend(self.pods.iter().filter(|p| p.namespace == tab.namespace).map(|p| p.name.clone()));
-            let mut controls = vec![Node::Select { id: "pod".into(), label: "Pod".into(), options: pods, selected: Some(tab.pod.clone().unwrap_or_else(|| ALL_PODS.into())) }];
+            let mut controls = vec![Node::Select { id: "log-namespace".into(), label: "Namespace".into(), options: self.namespaces.clone(), selected: Some(tab.namespace.clone()) }];
+            controls.push(Node::Select { id: "pod".into(), label: "Pod".into(), options: pods, selected: Some(tab.pod.clone().unwrap_or_else(|| ALL_PODS.into())) });
             if tab.pod.is_some() {
                 controls.push(Node::Select { id: "container".into(), label: "Container".into(), options: tab.containers.clone(), selected: tab.container.clone() });
             }
-            controls.push(Node::Select { id: "window".into(), label: "Time (UTC)".into(), options: logs::WINDOWS.iter().map(|w| w.to_string()).collect(), selected: Some(tab.window.clone()) });
+            controls.push(Node::Select { id: "window".into(), label: "Show".into(), options: logs::WINDOWS.iter().map(|w| w.to_string()).collect(), selected: Some(tab.window.clone()) });
             controls.push(Node::Button { id: "live".into(), label: if tab.live { "Live: on".into() } else { "Live: off".into() }, primary: tab.live });
             parts.push(Node::row(controls));
             if tab.window == logs::FROM {
@@ -985,6 +992,7 @@ mod extension {
                         }
                     }
                     "nav" | "overview" => s.open_section(&value),
+                    "log-namespace" => s.show_all(value),
                     "resources" if s.section == "pods" => s.open_pod(&value, true),
                     "pod" => {
                         let ns = s.tab().map(|t| t.namespace.clone()).unwrap_or_default();
