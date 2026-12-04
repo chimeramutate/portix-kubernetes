@@ -1023,63 +1023,72 @@ mod extension {
             let Some(open) = &self.deployment else { return };
             let name = open.id.split_once('/').map_or(open.id.as_str(), |(_, n)| n);
             let yaml_label = if open.yaml.is_some() { "Hide YAML" } else { "YAML" };
-            parts.push(Node::row(vec![
+            let mut actions = vec![
                 Node::Button { id: "deployment-back".into(), label: "\u{2190} Deployments".into(), primary: false },
                 Node::Button { id: "deployment-yaml".into(), label: yaml_label.into(), primary: false },
                 Node::Button { id: "redeploy".into(), label: "Redeploy".into(), primary: false },
-            ]));
+            ];
             let d = match &open.read {
                 Ok(d) => d,
                 Err(e) => {
+                    parts.push(Node::row(actions));
                     parts.push(Node::text(name, TextStyle::Title));
                     parts.push(Node::text(e.clone(), TextStyle::Error));
                     return;
                 }
             };
-            let healthy = d.ready == d.replicas && d.available == d.replicas;
+            // − and + pick the number of pods; Scale asks before changing it.
+            if open.ask.is_none() {
+                let target = open.target.unwrap_or(d.replicas);
+                actions.extend([
+                    Node::text("Pods", TextStyle::Muted),
+                    Node::Button { id: "scale-down".into(), label: "\u{2212}".into(), primary: false },
+                    Node::text(target.to_string(), TextStyle::Title),
+                    Node::Button { id: "scale-up".into(), label: "+".into(), primary: false },
+                ]);
+                if target != d.replicas {
+                    actions.push(Node::Button { id: "scale-apply".into(), label: format!("Scale to {target}"), primary: true });
+                    actions.push(Node::Button { id: "scale-reset".into(), label: "Reset".into(), primary: false });
+                }
+            }
+            parts.push(Node::row(actions));
+            if let Some(ask) = open.ask {
+                let (question, button) = match ask {
+                    Ask::Redeploy => (format!("Redeploy {}? Its pods are replaced one by one, so it keeps serving while they start.", d.name), "Redeploy"),
+                    Ask::Scale(0) => (format!("Scale {} from {} to 0 pods? It stops serving until it is scaled up again.", d.name, d.replicas), "Scale to 0"),
+                    Ask::Scale(n) => (format!("Scale {} from {} to {n} pods?", d.name, d.replicas), "Scale"),
+                };
+                parts.push(Node::text(question, TextStyle::Title));
+                parts.push(Node::row(vec![Node::Button { id: "confirm".into(), label: button.into(), primary: true }, Node::Button { id: "cancel-ask".into(), label: "Cancel".into(), primary: false }]));
+            }
             parts.push(Node::text(d.name.clone(), TextStyle::Title));
-            parts.push(Node::text(
-                format!("{}/{} ready \u{b7} {} up to date \u{b7} {} available \u{b7} {}", d.ready, d.replicas, d.updated, d.available, d.namespace),
-                if healthy { TextStyle::Muted } else { TextStyle::Error },
-            ));
-            let mut rollout = vec![d.strategy.clone()];
-            if !d.surge.is_empty() {
-                rollout.push(format!("max surge {}", d.surge));
-            }
-            if !d.unavailable.is_empty() {
-                rollout.push(format!("max unavailable {}", d.unavailable));
-            }
-            if !d.revision.is_empty() {
-                rollout.push(format!("revision {}", d.revision));
-            }
-            rollout.push(format!("{} old", pods::age(&d.created, now())));
-            parts.push(Node::text(rollout.join(" \u{b7} "), TextStyle::Muted));
-            match open.ask {
-                Some(ask) => {
-                    let (question, button) = match ask {
-                        Ask::Redeploy => (format!("Redeploy {}? Its pods are replaced one by one, so it keeps serving while they start.", d.name), "Redeploy"),
-                        Ask::Scale(0) => (format!("Scale {} from {} to 0 pods? It stops serving until it is scaled up again.", d.name, d.replicas), "Scale to 0"),
-                        Ask::Scale(n) => (format!("Scale {} from {} to {n} pods?", d.name, d.replicas), "Scale"),
-                    };
-                    parts.push(Node::text(question, TextStyle::Title));
-                    parts.push(Node::row(vec![Node::Button { id: "confirm".into(), label: button.into(), primary: true }, Node::Button { id: "cancel-ask".into(), label: "Cancel".into(), primary: false }]));
-                }
-                None => {
-                    // − and + pick the number; Scale asks before changing it.
-                    let target = open.target.unwrap_or(d.replicas);
-                    let mut stepper = vec![
-                        Node::text("Pods", TextStyle::Muted),
-                        Node::Button { id: "scale-down".into(), label: "\u{2212}".into(), primary: false },
-                        Node::text(target.to_string(), TextStyle::Title),
-                        Node::Button { id: "scale-up".into(), label: "+".into(), primary: false },
-                    ];
-                    if target != d.replicas {
-                        stepper.push(Node::Button { id: "scale-apply".into(), label: format!("Scale to {target}"), primary: true });
-                        stepper.push(Node::Button { id: "scale-reset".into(), label: "Reset".into(), primary: false });
-                    }
-                    parts.push(Node::row(stepper));
-                }
-            }
+            // The counts and how it rolls out, one row to read or copy from.
+            let healthy = d.ready == d.replicas && d.available == d.replicas;
+            let dash = |t: &str| if t.is_empty() { "\u{2014}".to_owned() } else { t.to_owned() };
+            let summary = Row {
+                id: "summary".into(),
+                cells: vec![
+                    format!("{}/{}", d.ready, d.replicas),
+                    d.updated.to_string(),
+                    d.available.to_string(),
+                    d.strategy.clone(),
+                    dash(&d.surge),
+                    dash(&d.unavailable),
+                    dash(&d.revision),
+                    pods::age(&d.created, now()),
+                    d.namespace.clone(),
+                ],
+                status: Some(if healthy { Status::Ok } else { Status::Warning }),
+            };
+            parts.push(Node::Table {
+                id: "summary".into(),
+                columns: ["Ready", "Up to date", "Available", "Strategy", "Max surge", "Max unavailable", "Revision", "Age", "Namespace"].map(String::from).to_vec(),
+                rows: vec![summary],
+                selected: None,
+                search: None,
+                checked: None,
+                copy: true,
+            });
             match &open.yaml {
                 Some(Ok(yaml)) => parts.push(Node::Log { text: yaml.clone(), lines: Vec::new(), columns: Vec::new(), follow: None }),
                 Some(Err(e)) => parts.push(Node::text(e.clone(), TextStyle::Error)),
@@ -1088,7 +1097,6 @@ mod extension {
                     let copy_table = |id: &str, columns: &[&str], rows: Vec<Row>| Node::Table { id: id.into(), columns: columns.iter().map(|c| c.to_string()).collect(), rows, selected: None, search: None, checked: None, copy: true };
                     let hint = |title: &str| Node::row(vec![Node::text(title, TextStyle::Title), Node::text("click a cell to copy it", TextStyle::Muted)]);
                     parts.push(hint("Containers"));
-                    let dash = |t: &str| if t.is_empty() { "\u{2014}".to_owned() } else { t.to_owned() };
                     let rows = d.containers.iter().map(|c| Row { id: c.name.clone(), cells: vec![c.name.clone(), c.image.clone(), dash(&c.requests), dash(&c.limits), dash(&c.probes)], status: None }).collect();
                     parts.push(copy_table("containers", &["Name", "Image", "Requests", "Limits", "Probes"], rows));
                     let ports: Vec<Row> = d
