@@ -5,7 +5,7 @@ use portix_extension::ui::{Row, Status};
 use serde_json::Value;
 
 /// One pod as the table shows it.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Pod {
     pub name: String,
     pub namespace: String,

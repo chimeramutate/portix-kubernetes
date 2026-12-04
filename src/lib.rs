@@ -61,6 +61,7 @@ The connection to the server 127.0.0.1:36195 was refused - did you specify the r
 #[cfg(target_arch = "wasm32")]
 mod extension {
     use std::cell::RefCell;
+    use std::collections::HashMap;
 
     use portix_extension::guest::portix::extension::{files as private_files, process, ssh, storage};
     use portix_extension::guest::{Guest, export_extension};
@@ -170,6 +171,20 @@ mod extension {
         next_tab: u32,
         /// About the last thing done, shown above the rest.
         notice: Option<String>,
+        /// Sections listed lately, by (section, namespace): going back to one
+        /// within [`FRESH`] seconds shows it again without asking the cluster.
+        seen: HashMap<(String, String), Seen>,
+    }
+
+    /// How long a section listed stays good to show again; Refresh asks anyway.
+    const FRESH: i64 = 30;
+
+    /// A section as it was listed, with when.
+    struct Seen {
+        at: i64,
+        listing: Option<Result<resources::Table, String>>,
+        overview: Option<(Vec<Card>, Result<Vec<Row>, String>)>,
+        pods: Option<(Vec<Pod>, String)>,
     }
 
     /// A log tab: every pod of a namespace, or one pod.
@@ -314,10 +329,19 @@ mod extension {
                     Err(e) => error = Some(e),
                 }
             }
+            // The namespaces answer for the cluster and are needed next anyway;
+            // a user who may not list them is asked the version instead.
+            let mut namespaces = Vec::new();
             let cluster = match contexts.first() {
                 None => Err(error.unwrap_or_else(|| "kubectl has no contexts here.".into())),
-                Some(c) => kubectl(&c.source, &["--context", &c.name, "version", "-o", "json", "--request-timeout=10s"])
-                    .map(|j| format!("{} · {}", c.name, sources::version_of(&j, "serverVersion").unwrap_or_else(|| "answered".into()))),
+                Some(c) => match kubectl(&c.source, &["--context", &c.name, "get", "namespaces", "-o", "json", "--request-timeout=10s"]).and_then(|b| pods::parse_namespaces(&b)) {
+                    Ok(ns) => {
+                        namespaces = ns;
+                        Ok(format!("{} · {} namespaces", c.name, namespaces.len()))
+                    }
+                    Err(_) => kubectl(&c.source, &["--context", &c.name, "version", "-o", "json", "--request-timeout=10s"])
+                        .map(|j| format!("{} · {}", c.name, sources::version_of(&j, "serverVersion").unwrap_or_else(|| "answered".into()))),
+                },
             };
             let ok = cluster.is_ok();
             done.push(step("Cluster", cluster));
@@ -327,6 +351,7 @@ mod extension {
 
             self.contexts = contexts;
             self.context = self.contexts.first().map(|c| c.name.clone());
+            self.namespaces = namespaces;
             self.open_context();
         }
 
@@ -337,7 +362,10 @@ mod extension {
             self.tabs.clear();
             self.pods.clear();
             self.pods_of.clear();
-            self.load_namespaces();
+            self.seen.clear();
+            if self.namespaces.is_empty() {
+                self.load_namespaces();
+            }
             self.load_section();
         }
 
@@ -379,8 +407,40 @@ mod extension {
             Ok(())
         }
 
-        /// The open section again, from the cluster.
+        /// The open section: as listed a moment ago, or from the cluster.
+        fn show_section(&mut self) {
+            let key = (self.section.clone(), self.ns());
+            match self.seen.get(&key) {
+                Some(seen) if now() - seen.at < FRESH => {
+                    self.listing = seen.listing.clone();
+                    self.overview = seen.overview.clone();
+                    if let Some((pods, of)) = seen.pods.clone() {
+                        self.pods = pods;
+                        self.pods_of = of;
+                    }
+                }
+                _ => self.load_section(),
+            }
+        }
+
+        /// The open section again, from the cluster; kept when it listed fine.
         fn load_section(&mut self) {
+            self.fetch_section();
+            let ok = match self.section.as_str() {
+                LOGS => false,
+                OVERVIEW => self.overview.as_ref().is_some_and(|(cards, _)| cards.iter().all(|c| !c.badge.is_empty())),
+                _ => matches!(self.listing, Some(Ok(_))),
+            };
+            let key = (self.section.clone(), self.ns());
+            if ok {
+                let pods = matches!(self.section.as_str(), OVERVIEW | "pods").then(|| (self.pods.clone(), self.pods_of.clone()));
+                self.seen.insert(key, Seen { at: now(), listing: self.listing.clone(), overview: self.overview.clone(), pods });
+            } else {
+                self.seen.remove(&key);
+            }
+        }
+
+        fn fetch_section(&mut self) {
             let (now, ns) = (now(), self.ns());
             let all = ns == ALL;
             match self.section.clone().as_str() {
@@ -414,7 +474,7 @@ mod extension {
                 LOGS => {
                     if self.tabs.is_empty() {
                         self.add_tab();
-                    } else {
+                    } else if self.tab().is_some_and(|t| t.logs.is_none()) {
                         self.load_logs();
                     }
                 }
@@ -429,7 +489,7 @@ mod extension {
         fn open_section(&mut self, section: &str) {
             if resources::known(section) {
                 self.section = section.to_owned();
-                self.load_section();
+                self.show_section();
             }
         }
 
@@ -824,17 +884,16 @@ mod extension {
             });
             let pod = tab.pod.as_ref().and_then(|n| self.pods.iter().find(|p| &p.name == n && p.namespace == tab.namespace));
             match (&tab.pod, pod) {
-                (Some(name), Some(pod)) => {
+                (Some(_), Some(pod)) => {
                     let age = pod.row(now()).cells.get(4).cloned().unwrap_or_default();
                     let status = match pod.severity() {
                         Status::Ok => TextStyle::Muted,
                         _ => TextStyle::Error,
                     };
-                    parts.push(Node::text(name.clone(), TextStyle::Title));
+                    // The tab already names the pod; this says how it is.
                     parts.push(Node::text(format!("{} · ready {} · {} restarts · {age} old · {}", pod.status, pod.ready, pod.restarts, tab.namespace), status));
                 }
-                (Some(name), None) => parts.push(Node::text(format!("{name} · {}", tab.namespace), TextStyle::Title)),
-                (None, _) => parts.push(Node::text(format!("All pods in {}", tab.namespace), TextStyle::Title)),
+                _ => {}
             }
             let mut pods = vec![ALL_PODS.to_owned()];
             pods.extend(self.pods.iter().filter(|p| p.namespace == tab.namespace).map(|p| p.name.clone()));
@@ -961,6 +1020,9 @@ mod extension {
                     "refresh" => {
                         s.load_namespaces();
                         s.load_section();
+                        if s.section == LOGS {
+                            s.load_logs();
+                        }
                     }
                     "new" => s.form = Some(NewForm { kind: Kind::File, file: None }),
                     "cancel" => s.form = None,
@@ -979,6 +1041,7 @@ mod extension {
                     "relogin" => s.relogin(&value),
                     "context" => {
                         s.context = Some(value);
+                        s.namespaces.clear();
                         s.open_context();
                     }
                     // A namespace narrows the section; in the logs, the open tab reads it.
@@ -988,7 +1051,7 @@ mod extension {
                             let ns = s.log_ns();
                             s.show_all(ns);
                         } else {
-                            s.load_section();
+                            s.show_section();
                         }
                     }
                     "nav" | "overview" => s.open_section(&value),
