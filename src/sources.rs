@@ -59,13 +59,44 @@ pub fn parse_clusters(json: &str) -> Result<Vec<Cluster>, String> {
 }
 
 /// A kubeconfig for one place behind Rancher, with the token in it, as
-/// Rancher's own download has. `server` and `token` are already checked.
+/// Rancher's own download has. `server` and `token` are already checked; an
+/// empty token is no login, to reach Rancher's login endpoint.
 pub fn kubeconfig(server: &str, name: &str, token: &str) -> String {
     let name = plain(name);
+    let user = if token.trim().is_empty() { " {}".to_owned() } else { format!("\n    token: \"{}\"", token.trim()) };
     format!(
-        "apiVersion: v1\nkind: Config\nclusters:\n- name: \"{name}\"\n  cluster:\n    server: \"{server}\"\nusers:\n- name: \"portix-rancher\"\n  user:\n    token: \"{token}\"\ncontexts:\n- name: \"{name}\"\n  context:\n    cluster: \"{name}\"\n    user: \"portix-rancher\"\ncurrent-context: \"{name}\"\n",
-        token = token.trim()
+        "apiVersion: v1\nkind: Config\nclusters:\n- name: \"{name}\"\n  cluster:\n    server: \"{server}\"\nusers:\n- name: \"portix-rancher\"\n  user:{user}\ncontexts:\n- name: \"{name}\"\n  context:\n    cluster: \"{name}\"\n    user: \"portix-rancher\"\ncurrent-context: \"{name}\"\n"
     )
+}
+
+/// Where Rancher takes a local user's name and password; extension.toml allows these exact paths.
+pub const LOGIN_PATH: &str = "/v3-public/localProviders/local?action=login";
+pub const LOGOUT_PATH: &str = "/v3/tokens?action=logout";
+
+/// What the login endpoint is sent: JSON, so any character in the password is kept as typed.
+pub fn login_body(user: &str, password: &str) -> String {
+    serde_json::json!({ "username": user, "password": password, "responseType": "token", "description": "Portix" }).to_string()
+}
+
+/// The token in Rancher's answer to a login.
+pub fn login_token(json: &str) -> Result<String, String> {
+    let v: Value = serde_json::from_str(json).map_err(|_| "Rancher did not answer the login.".to_string())?;
+    let token = v.get("token").and_then(Value::as_str).unwrap_or_default();
+    if token_ok(token) { Ok(token.to_owned()) } else { Err("Rancher did not return a token.".into()) }
+}
+
+/// kubectl's error for a refused login or an expired token, said plainly.
+pub fn login_error(e: &str) -> String {
+    if e.contains("Unauthorized") || e.contains("401") || e.contains("authentication failed") {
+        "Rancher refused the username or password.".into()
+    } else {
+        e.to_owned()
+    }
+}
+
+/// Whether kubectl failed because the token is no longer accepted.
+pub fn expired(e: &str) -> bool {
+    e.contains("Unauthorized") || e.contains("must be logged in") || e.contains("401")
 }
 
 /// The private file a cluster's kubeconfig goes in.
@@ -105,5 +136,18 @@ mod tests {
         assert!(k.contains("server: \"https://rancher.example.com/k8s/clusters/c-m-abc12\"") && k.contains("token: \"token-a:b\"") && k.contains("current-context: \"prod\""));
         assert_eq!(file_name("c-m-abc12"), "rancher-c-m-abc12.yaml");
         assert_eq!(file_name("../x"), "rancher-x.yaml");
+        let anon = kubeconfig("https://r.example.com", "login", "");
+        assert!(anon.contains("  user: {}") && !anon.contains("token"), "{anon}");
+    }
+
+    #[test]
+    fn password_login() {
+        let body = login_body("admin", "p\"a ss\\w");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((v["username"].as_str(), v["password"].as_str(), v["responseType"].as_str()), (Some("admin"), Some("p\"a ss\\w"), Some("token")));
+        assert_eq!(login_token(r#"{"type":"token","token":"token-ab12:XyZ"}"#).unwrap(), "token-ab12:XyZ");
+        assert!(login_token(r#"{"type":"error","message":"x"}"#).is_err() && login_token("<html>").is_err());
+        assert_eq!(login_error("Error from server (Unauthorized): x"), "Rancher refused the username or password.");
+        assert!(expired("error: You must be logged in to the server (Unauthorized)") && !expired("connection refused"));
     }
 }

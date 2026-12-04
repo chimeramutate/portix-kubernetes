@@ -304,16 +304,16 @@ mod extension {
             let profile = match kind {
                 Kind::File => {
                     let Some(path) = self.form.as_ref().and_then(|f| f.file.clone()) else { return self.notice = Some("Choose the kubeconfig file first.".into()) };
-                    Profile { name, kind, target: path, files: vec![] }
+                    Profile { name, kind, target: path, files: vec![], user: String::new() }
                 }
                 Kind::Ssh => {
                     let host = field(form, "host");
                     if !sources::safe_word(&host) {
                         return self.notice = Some("Type a host from ~/.ssh/config, or user@host. It cannot start with - or hold spaces.".into());
                     }
-                    Profile { name, kind, target: host, files: vec![] }
+                    Profile { name, kind, target: host, files: vec![], user: String::new() }
                 }
-                Kind::Rancher => match rancher_login(&name, &field(form, "url"), &field(form, "token")) {
+                Kind::Rancher => match rancher_login(&name, &field(form, "url"), &field(form, "user"), &password(form)) {
                     Ok(p) => p,
                     Err(e) => return self.notice = Some(e),
                 },
@@ -338,6 +338,23 @@ mod extension {
             self.open_profile(&name);
         }
 
+        /// A new token for the Rancher connection on screen, from the password typed again.
+        fn relogin(&mut self, form: &str) {
+            let Some(old) = self.profile.as_ref().and_then(|n| self.profiles.iter().find(|p| &p.name == n)).cloned() else { return };
+            match rancher_login(&old.name, &old.target, &old.user, &password(form)) {
+                Ok(new) => {
+                    let all: Vec<Profile> = self.profiles.iter().map(|p| if p.name == old.name { new.clone() } else { p.clone() }).collect();
+                    if let Err(e) = save(&all) {
+                        return self.notice = Some(format!("Could not save the login: {e}"));
+                    }
+                    self.profiles = all;
+                    self.notice = Some("Logged in again.".into());
+                    self.open_profile(&old.name);
+                }
+                Err(e) => self.notice = Some(e),
+            }
+        }
+
         /// Forgets the connection on screen; a Rancher login's token files are deleted.
         fn remove(&mut self) {
             let Some(name) = self.profile.clone() else { return };
@@ -346,13 +363,14 @@ mod extension {
             if let Err(e) = save(&all) {
                 return self.notice = Some(format!("Could not remove {name}: {e}"));
             }
+            rancher_logout(&gone);
             for f in &gone.files {
                 let _ = private_files::remove(files::short(f));
             }
             self.profiles = all;
             self.notice = Some(match gone.kind {
                 Kind::File => format!("Removed {name}. The kubeconfig file itself is untouched."),
-                Kind::Rancher => format!("Removed {name}; its Rancher token is deleted from this computer."),
+                Kind::Rancher => format!("Removed {name}; it is logged out of Rancher and its token is deleted from this computer."),
                 Kind::Ssh => format!("Removed {name}."),
             });
             let next = self.profiles.first().map_or(profiles::LOCAL.to_owned(), |p| p.name.clone());
@@ -420,13 +438,14 @@ mod extension {
                     });
                 }
                 Kind::Rancher => {
-                    parts.push(Node::text("Create a token in Rancher under Account → API Keys. It is kept on this computer, readable by you only, until you remove the connection.", TextStyle::Muted));
+                    parts.push(Node::text("A local Rancher user. The password is sent to Rancher once and not kept; the token Rancher returns is kept on this computer, readable by you only, until you remove the connection.", TextStyle::Muted));
                     parts.push(Node::Form {
                         id: "new-rancher".into(),
                         fields: vec![
                             name,
                             Field { name: "url".into(), label: "Rancher address".into(), placeholder: "https://rancher.example.com".into(), secret: false },
-                            Field { name: "token".into(), label: "API token".into(), placeholder: String::new(), secret: true },
+                            Field { name: "user".into(), label: "Username".into(), placeholder: String::new(), secret: false },
+                            Field { name: "password".into(), label: "Password".into(), placeholder: String::new(), secret: true },
                         ],
                         submit: "Save".into(),
                     });
@@ -454,7 +473,13 @@ mod extension {
             }
             parts.push(Node::row(head));
             if let Some(e) = &self.error {
-                parts.push(Node::Empty { title: format!("Cannot connect to {name}"), text: format!("{e} Check the connection, then Refresh.") });
+                let rancher = self.profiles.iter().any(|p| p.name == name && p.kind == Kind::Rancher);
+                if rancher && sources::expired(e) {
+                    parts.push(Node::Empty { title: "The Rancher login has expired".into(), text: "Type the password again to get a new token.".into() });
+                    parts.push(Node::Form { id: "relogin".into(), fields: vec![Field { name: "password".into(), label: "Password".into(), placeholder: String::new(), secret: true }], submit: "Log in again".into() });
+                } else {
+                    parts.push(Node::Empty { title: format!("Cannot connect to {name}"), text: format!("{e} Check the connection, then Refresh.") });
+                }
                 return parts;
             }
             let Some(pod) = self.pod.as_ref().and_then(|n| self.pods.iter().find(|p| &p.name == n)) else {
@@ -495,27 +520,50 @@ mod extension {
         }
     }
 
-    /// Logs in to Rancher with an address and token: lists the clusters it
-    /// allows and writes a private kubeconfig for each.
-    fn rancher_login(name: &str, url: &str, token: &str) -> Result<Profile, String> {
+    /// Logs in to Rancher with a local user's name and password: Rancher
+    /// returns a token, which then lists the clusters it allows, and a
+    /// private kubeconfig is written for each. The password is only in a
+    /// private file while kubectl sends it, never in a command line.
+    fn rancher_login(name: &str, url: &str, user: &str, password: &str) -> Result<Profile, String> {
         let url = sources::rancher_url(url)?;
-        if !sources::token_ok(token) {
-            return Err("Paste an API token from Rancher → Account → API Keys.".into());
+        if user.is_empty() || password.is_empty() {
+            return Err("Type the Rancher username and password.".into());
         }
-        let api = private_files::write("rancher-api.yaml", &sources::kubeconfig(&url, "rancher", token)).map_err(|e| format!("Could not keep the login: {e}"))?;
+        let keep = |e: String| format!("Could not keep the login: {e}");
+        let anon = private_files::write("rancher-login.yaml", &sources::kubeconfig(&url, "rancher", "")).map_err(keep)?;
+        let body = private_files::write("rancher-login.json", &sources::login_body(user, password)).map_err(keep);
+        let answer = body.and_then(|body| kubectl(&Source::File(anon), &["create", "--raw", sources::LOGIN_PATH, "-f", &body]).map_err(|e| sources::login_error(&e)));
+        let _ = private_files::remove("rancher-login.json");
+        let _ = private_files::remove("rancher-login.yaml");
+        let token = sources::login_token(&answer?)?;
+        let api = private_files::write("rancher-api.yaml", &sources::kubeconfig(&url, "rancher", &token)).map_err(keep)?;
         let answer = kubectl(&Source::File(api), &["get", "--raw", "/v3/clusters"]);
         let _ = private_files::remove("rancher-api.yaml");
-        let clusters = answer.and_then(|j| sources::parse_clusters(&j)).map_err(|e| format!("Rancher did not accept the login: {e}"))?;
+        let clusters = answer.and_then(|j| sources::parse_clusters(&j)).map_err(|e| format!("Rancher did not list the clusters: {e}"))?;
         if clusters.is_empty() {
-            return Err("This token sees no clusters in Rancher.".into());
+            return Err("This user sees no clusters in Rancher.".into());
         }
         let mut written = Vec::new();
         for c in &clusters {
             let server = format!("{url}/k8s/clusters/{}", c.id);
             let file = sources::file_name(&format!("{name}-{}", c.id));
-            written.push(private_files::write(&file, &sources::kubeconfig(&server, &c.name, token)).map_err(|e| format!("Could not keep the login: {e}"))?);
+            written.push(private_files::write(&file, &sources::kubeconfig(&server, &c.name, &token)).map_err(keep)?);
         }
-        Ok(Profile { name: name.to_owned(), kind: Kind::Rancher, target: url, files: written })
+        Ok(Profile { name: name.to_owned(), kind: Kind::Rancher, target: url, files: written, user: user.to_owned() })
+    }
+
+    /// Ends a Rancher login's token on the server, before its files go.
+    fn rancher_logout(profile: &Profile) {
+        let Some(file) = profile.files.first() else { return };
+        if let Ok(empty) = private_files::write("rancher-logout.json", "{}") {
+            let _ = kubectl(&Source::File(file.clone()), &["create", "--raw", sources::LOGOUT_PATH, "-f", &empty]);
+            let _ = private_files::remove("rancher-logout.json");
+        }
+    }
+
+    /// A form's password field, exactly as typed: spaces count.
+    fn password(form: &str) -> String {
+        serde_json::from_str::<serde_json::Value>(form).ok().and_then(|v| v.get("password")?.as_str().map(str::to_owned)).unwrap_or_default()
     }
 
     /// One field of a sent form (a JSON object of strings).
@@ -557,6 +605,7 @@ mod extension {
                     }
                     "new-file" | "new-ssh" | "new-rancher" => s.save_new(&value),
                     "remove" => s.remove(),
+                    "relogin" => s.relogin(&value),
                     "refresh" => {
                         let name = s.profile.clone().unwrap_or_else(|| profiles::LOCAL.into());
                         s.open_profile(&name);

@@ -42,6 +42,9 @@ pub struct Profile {
     /// Rancher: the private kubeconfig written for each cluster.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// Rancher: the user name, to log in again when the token expires. Never shown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user: String,
 }
 
 pub fn parse(stored: &str) -> Vec<Profile> {
@@ -74,8 +77,8 @@ mod tests {
     #[test]
     fn profiles_round_trip_and_bad_storage_is_empty() {
         let p = vec![
-            Profile { name: "prod".into(), kind: Kind::Ssh, target: "deploy@10.0.0.5".into(), files: vec![] },
-            Profile { name: "rancher".into(), kind: Kind::Rancher, target: "https://r.example.com".into(), files: vec!["/x/rancher-c-1.yaml".into()] },
+            Profile { name: "prod".into(), kind: Kind::Ssh, target: "deploy@10.0.0.5".into(), files: vec![], user: String::new() },
+            Profile { name: "rancher".into(), kind: Kind::Rancher, target: "https://r.example.com".into(), files: vec!["/x/rancher-c-1.yaml".into()], user: "admin".into() },
         ];
         assert_eq!(parse(&store(&p)), p);
         assert!(parse("").is_empty() && parse("not json").is_empty());
@@ -84,7 +87,7 @@ mod tests {
 
     #[test]
     fn names_are_checked() {
-        let p = vec![Profile { name: "prod".into(), kind: Kind::File, target: "/k".into(), files: vec![] }];
+        let p = vec![Profile { name: "prod".into(), kind: Kind::File, target: "/k".into(), files: vec![], user: String::new() }];
         assert_eq!(check_name("  staging ", &p).unwrap(), "staging");
         for bad in ["", "  ", "PROD", "this computer", &"x".repeat(41)] {
             assert!(check_name(bad, &p).is_err(), "{bad:?}");
