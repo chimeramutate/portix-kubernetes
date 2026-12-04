@@ -41,7 +41,15 @@ args = ["--context", "*", "--namespace", "*", "get", "pods", "-o", "json"]
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
-args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--tail", "500"]
+args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--tail", "2000"]
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since", "*", "--tail", "2000"]
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since-time", "*", "--tail", "2000"]
 
 [[capabilities]]
 kind = "process:exec"
@@ -66,7 +74,15 @@ args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "get", "pods"
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
-args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--tail", "500"]
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--tail", "2000"]
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since", "*", "--tail", "2000"]
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since-time", "*", "--tail", "2000"]
 
 # Rancher login: lists the clusters the token may see, through Rancher's API.
 [[capabilities]]
@@ -101,4 +117,12 @@ args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "?", "--", "kubectl", 
 [[capabilities]]
 kind = "process:exec"
 command = "ssh"
-args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "?", "--", "kubectl", "--context", "?", "--namespace", "?", "logs", "?", "--container", "?", "--tail", "500"]
+args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "?", "--", "kubectl", "--context", "?", "--namespace", "?", "logs", "?", "--container", "?", "--timestamps", "--tail", "2000"]
+[[capabilities]]
+kind = "process:exec"
+command = "ssh"
+args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "?", "--", "kubectl", "--context", "?", "--namespace", "?", "logs", "?", "--container", "?", "--timestamps", "--since", "?", "--tail", "2000"]
+[[capabilities]]
+kind = "process:exec"
+command = "ssh"
+args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "?", "--", "kubectl", "--context", "?", "--namespace", "?", "logs", "?", "--container", "?", "--timestamps", "--since-time", "?", "--tail", "2000"]

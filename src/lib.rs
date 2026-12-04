@@ -6,6 +6,7 @@
 //! only read.
 
 mod files;
+mod logs;
 mod sources;
 mod pods;
 
@@ -61,11 +62,10 @@ mod extension {
     use portix_extension::guest::{Guest, export_extension};
     use portix_extension::ui::{Field, Node, TextStyle};
 
-    use crate::pods::{self, COLUMNS, Pod};
-    use crate::{files, sources};
+    use portix_extension::ui::Row;
 
-    /// How many log lines a pod's logs show; extension.toml allows this one.
-    const TAIL: &str = "500";
+    use crate::pods::{self, Pod};
+    use crate::{files, logs, sources};
 
     /// Where a context lives, and so how kubectl is run for it.
     #[derive(Clone, PartialEq)]
@@ -150,7 +150,14 @@ mod extension {
         namespace: Option<String>,
         pods: Vec<Pod>,
         pod: Option<String>,
-        logs: Option<Result<String, String>>,
+        container: Option<String>,
+        /// One of `logs::WINDOWS`.
+        window: String,
+        /// The time typed for "From a time…", as RFC 3339.
+        from: Option<String>,
+        live: bool,
+        /// The pod's log lines, with their timestamps, or why there are none.
+        logs: Option<Result<Vec<String>, String>>,
         error: Option<String>,
         /// About the last thing added or removed, shown above the rest.
         notice: Option<String>,
@@ -177,6 +184,9 @@ mod extension {
         /// Reads every source again; keeps the selected context if it is still there.
         fn load(&mut self) {
             self.loaded = true;
+            if self.window.is_empty() {
+                self.window = logs::WINDOWS[0].into();
+            }
             self.error = None;
             self.files = list(files::KEY);
             self.servers = list(sources::SSH_KEY);
@@ -224,6 +234,7 @@ mod extension {
         fn load_pods(&mut self) {
             self.pod = None;
             self.logs = None;
+            self.live = false;
             let ns = self.namespace.clone().unwrap_or_else(|| "default".into());
             let (source, ctx) = (self.source(), self.context());
             match kubectl(&source, &["--context", &ctx, "--namespace", &ns, "get", "pods", "-o", "json"]).and_then(|b| pods::parse_pods(&b)) {
@@ -238,12 +249,55 @@ mod extension {
             }
         }
 
-        fn load_logs(&mut self, pod: &str) {
+        fn open_pod(&mut self, pod: &str) {
             self.pod = Some(pod.to_owned());
+            self.container = self.pods.iter().find(|p| p.name == pod).and_then(|p| p.containers.first().cloned());
+            self.load_logs();
+        }
+
+        /// kubectl logs for the selected pod and container, with `window`.
+        fn logs_since(&self, window: &[String]) -> Result<String, String> {
+            let (Some(pod), Some(container)) = (&self.pod, &self.container) else { return Err("This pod has no container.".into()) };
             let ns = self.namespace.clone().unwrap_or_else(|| "default".into());
-            let container = self.pods.iter().find(|p| p.name == pod).and_then(|p| p.containers.first().cloned()).unwrap_or_default();
             let (source, ctx) = (self.source(), self.context());
-            self.logs = Some(kubectl(&source, &["--context", &ctx, "--namespace", &ns, "logs", pod, "--container", &container, "--tail", TAIL]));
+            let mut args = vec!["--context", &ctx, "--namespace", &ns, "logs", pod, "--container", container, "--timestamps"];
+            args.extend(window.iter().map(String::as_str));
+            kubectl(&source, &args)
+        }
+
+        /// The log again, from the time chosen.
+        fn load_logs(&mut self) {
+            if self.window == logs::FROM && self.from.is_none() {
+                self.logs = None;
+                return;
+            }
+            let window = logs::window_args(&self.window, self.from.as_deref());
+            self.logs = Some(self.logs_since(&window).map(|text| {
+                let mut lines = Vec::new();
+                logs::merge(&mut lines, &text);
+                lines
+            }));
+        }
+
+        /// A live log's tick: the lines since the newest one shown.
+        fn follow(&mut self) {
+            let Some(Ok(lines)) = &self.logs else { return };
+            let window: Vec<String> = match logs::last_time(lines) {
+                Some(t) => vec!["--since-time".into(), t.into(), "--tail".into(), logs::LINES_ARG.into()],
+                None => vec!["--since".into(), "5s".into(), "--tail".into(), logs::LINES_ARG.into()],
+            };
+            match self.logs_since(&window) {
+                Ok(text) => {
+                    if let Some(Ok(lines)) = &mut self.logs {
+                        logs::merge(lines, &text);
+                    }
+                }
+                // The pod went away or the cluster stopped answering: stop following and say why.
+                Err(e) => {
+                    self.live = false;
+                    self.notice = Some(format!("Live log stopped: {e}"));
+                }
+            }
         }
 
         /// Selects the first context of a source just added.
@@ -376,8 +430,8 @@ mod extension {
             self.load();
         }
 
-        fn view(&self) -> Node {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        /// The list at the left: where the pods come from, and the pods.
+        fn side(&self, now: i64) -> Vec<Node> {
             let mut parts = vec![
                 Node::row(vec![
                     Node::Select {
@@ -391,13 +445,13 @@ mod extension {
                 ]),
                 Node::row(vec![
                     Node::File { id: "add-kubeconfig".into(), label: "Add kubeconfig…".into() },
-                    Node::Button { id: "show-ssh".into(), label: "Connect via SSH…".into(), primary: self.panel == Some(Panel::Ssh) },
-                    Node::Button { id: "show-rancher".into(), label: "Log in to Rancher…".into(), primary: self.panel == Some(Panel::Rancher) },
+                    Node::Button { id: "show-ssh".into(), label: "Via SSH…".into(), primary: self.panel == Some(Panel::Ssh) },
+                    Node::Button { id: "show-rancher".into(), label: "Rancher…".into(), primary: self.panel == Some(Panel::Rancher) },
                 ]),
             ];
             match self.panel {
                 Some(Panel::Ssh) => {
-                    parts.push(Node::text("Runs kubectl on the server with your Mac's ssh: your keys, ssh-agent and ~/.ssh/config. Password logins are not used.", TextStyle::Muted));
+                    parts.push(Node::text("Runs kubectl on the server with your computer's ssh: your keys, ssh-agent and ~/.ssh/config. Password logins are not used.", TextStyle::Muted));
                     parts.push(Node::Form {
                         id: "ssh-form".into(),
                         fields: vec![Field { name: "host".into(), label: "SSH host".into(), placeholder: "an alias from ~/.ssh/config, or user@host".into(), secret: false }],
@@ -435,34 +489,60 @@ mod extension {
                     title: "Cannot read the cluster".into(),
                     text: format!("{e} Check that kubectl works with this context, or add one: a kubeconfig file, a server over SSH or a Rancher login. Then Refresh."),
                 });
-                return Node::column(parts);
-            }
-            if self.pods.is_empty() {
+            } else if self.pods.is_empty() {
                 parts.push(Node::Empty {
                     title: "No pods here".into(),
                     text: format!("{} has no pods in this context. Pick another namespace.", self.namespace.as_deref().unwrap_or("This namespace")),
                 });
-                return Node::column(parts);
-            }
-            parts.push(Node::text(format!("{} pods", self.pods.len()), TextStyle::Muted));
-            parts.push(Node::Table {
-                id: "pods".into(),
-                columns: COLUMNS.iter().map(|c| c.to_string()).collect(),
-                rows: self.pods.iter().map(|p| p.row(now)).collect(),
-                selected: self.pod.clone(),
-            });
-            if let (Some(pod), Some(logs)) = (&self.pod, &self.logs) {
-                parts.push(Node::row(vec![
-                    Node::text(format!("Logs: {pod} (last {TAIL} lines)"), TextStyle::Title),
-                    Node::Button { id: "close-logs".into(), label: "Close".into(), primary: false },
-                ]));
-                parts.push(match logs {
-                    Ok(text) if text.is_empty() => Node::text("No log lines yet.", TextStyle::Muted),
-                    Ok(text) => Node::Log { text: text.clone() },
-                    Err(e) => Node::text(e.clone(), TextStyle::Error),
+            } else {
+                parts.push(Node::Table {
+                    id: "pods".into(),
+                    columns: vec![format!("Pods ({})", self.pods.len()), "Status".into()],
+                    rows: self.pods.iter().map(|p| {
+                        let row = p.row(now);
+                        Row { cells: row.cells.into_iter().take(2).collect(), ..row }
+                    }).collect(),
+                    selected: self.pod.clone(),
+                    search: Some("Search pods".into()),
                 });
             }
-            Node::column(parts)
+            parts
+        }
+
+        /// The selected pod's log, with its container, time and live controls.
+        fn main(&self, now: i64) -> Vec<Node> {
+            let Some(pod) = self.pod.as_ref().and_then(|name| self.pods.iter().find(|p| &p.name == name)) else {
+                return vec![Node::Empty { title: "Pick a pod".into(), text: "Its log shows here. Search the list to find one.".into() }];
+            };
+            let row = pod.row(now);
+            let mut parts = vec![
+                Node::text(pod.name.clone(), TextStyle::Title),
+                Node::text(format!("{} · ready {} · {} restarts · {} old · node {}", pod.status, pod.ready, pod.restarts, row.cells[4], if pod.node.is_empty() { "none" } else { &pod.node }), TextStyle::Muted),
+                Node::row(vec![
+                    Node::Select { id: "container".into(), label: "Container".into(), options: pod.containers.clone(), selected: self.container.clone() },
+                    Node::Select { id: "window".into(), label: "Time (UTC)".into(), options: logs::WINDOWS.iter().map(|w| w.to_string()).collect(), selected: Some(self.window.clone()) },
+                    Node::Button { id: "live".into(), label: if self.live { "Live: on".into() } else { "Live: off".into() }, primary: self.live },
+                ]),
+            ];
+            if self.window == logs::FROM {
+                parts.push(Node::Form {
+                    id: "from".into(),
+                    fields: vec![Field { name: "time".into(), label: "From (UTC)".into(), placeholder: self.from.clone().unwrap_or_else(|| "2026-12-04 09:30".into()), secret: false }],
+                    submit: "Show".into(),
+                });
+            }
+            parts.push(match &self.logs {
+                None => Node::text("Type a time to show the log from.", TextStyle::Muted),
+                Some(Ok(lines)) if lines.is_empty() && !self.live => Node::Empty { title: "No log lines".into(), text: "Nothing was written in this time. Pick a longer time, or turn Live on to wait for new lines.".into() },
+                Some(Ok(lines)) => Node::Log { text: logs::shown(lines), follow: self.live.then(|| "tick".into()) },
+                Some(Err(e)) => Node::text(e.clone(), TextStyle::Error),
+            });
+            parts
+        }
+
+        fn view(&self) -> Node {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            Node::Split { side: self.side(now), main: self.main(now) }
         }
     }
 
@@ -490,7 +570,9 @@ mod extension {
         fn event(_view: String, id: String, value: String) {
             STATE.with_borrow_mut(|s| {
                 // A notice is about the last thing done; the next action clears it.
-                s.notice = None;
+                if id != "tick" {
+                    s.notice = None;
+                }
                 match id.as_str() {
                     "context" => {
                         s.namespace = Some("default".into());
@@ -503,11 +585,25 @@ mod extension {
                         s.load_pods();
                     }
                     "refresh" => s.load(),
-                    "pods" => s.load_logs(&value),
-                    "close-logs" => {
-                        s.pod = None;
-                        s.logs = None;
+                    "pods" => s.open_pod(&value),
+                    "container" => {
+                        s.container = Some(value);
+                        s.load_logs();
                     }
+                    "window" => {
+                        s.window = value;
+                        s.load_logs();
+                    }
+                    "from" => match logs::parse_from(&field(&value, "time")) {
+                        Ok(t) => {
+                            s.from = Some(t);
+                            s.load_logs();
+                        }
+                        Err(e) => s.notice = Some(e),
+                    },
+                    "live" => s.live = !s.live,
+                    "tick" if s.live => s.follow(),
+                    "tick" => {}
                     "add-kubeconfig" => s.add_file(&value),
                     "show-ssh" => s.panel = if s.panel == Some(Panel::Ssh) { None } else { Some(Panel::Ssh) },
                     "show-rancher" => s.panel = if s.panel == Some(Panel::Rancher) { None } else { Some(Panel::Rancher) },

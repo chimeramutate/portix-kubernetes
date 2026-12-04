@@ -45,8 +45,6 @@ impl Pod {
     }
 }
 
-pub const COLUMNS: [&str; 6] = ["Name", "Status", "Ready", "Restarts", "Age", "Node"];
-
 fn text(v: &Value, path: &[&str]) -> String {
     path.iter().fold(v, |v, k| &v[k]).as_str().unwrap_or_default().to_owned()
 }
