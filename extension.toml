@@ -3,14 +3,14 @@ name = "Kubernetes"
 version = "0.1.3"
 schema_version = 1
 authors = ["Portix"]
-description = "Pods and their logs from your clusters: your kubeconfig, kubeconfig files, a server over SSH (password or key) or a Rancher login. Read-only on your clusters: it runs only kubectl commands that read, plus the Rancher login."
+description = "Pods and their logs from your clusters: your kubeconfig, kubeconfig files, the SSH servers you allow in their Portix profile, or a Rancher login. Read-only on your clusters: it runs only kubectl commands that read, plus the Rancher login."
 repository = "https://github.com/chimeramutate/portix-kubernetes"
 
 [views.pods]
 label = "Kubernetes"
 icon = "icons/kubernetes.svg"
 
-# Remembers what you add: kubeconfig file paths, SSH hosts, and after a
+# Remembers what you add: kubeconfig file paths, and after a
 # Rancher login a private kubeconfig per cluster (readable by you only).
 [[capabilities]]
 kind = "storage"
@@ -84,6 +84,22 @@ kind = "process:exec"
 command = "kubectl"
 args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since-time", "*", "--tail", "2000"]
 
+# Connecting: kubectl is there, and the cluster answers within 10 s.
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["version", "--client", "-o", "json"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "version", "-o", "json", "--request-timeout=10s"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "version", "-o", "json", "--request-timeout=10s"]
+
 # Rancher login: lists the clusters the token may see, through Rancher's API.
 [[capabilities]]
 kind = "process:exec"
@@ -102,8 +118,24 @@ kind = "process:exec"
 command = "kubectl"
 args = ["--kubeconfig", "*", "create", "--raw", "/v3/tokens?action=logout", "-f", "*"]
 
-# The same reading commands on a server you add, over Portix's own SSH:
-# Portix quotes each argument for the server's shell.
+# The same reading commands on a server whose SSH profile allows this
+# extension, over Portix's own SSH: Portix quotes each argument for the
+# server's shell. `echo portix-connected` only checks the server answers.
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "echo"
+args = ["portix-connected"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["version", "--client", "-o", "json"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "version", "-o", "json", "--request-timeout=10s"]
 
 [[capabilities]]
 kind = "ssh:exec"

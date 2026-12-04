@@ -1,8 +1,9 @@
-//! Saved connections, listed like Portix's SSH profiles: a name the user
-//! picks and where the cluster is. Only the name is ever shown; the file
-//! path, host or Rancher address stays in storage.
+//! Connections the extension keeps itself, beside the SSH profiles the user
+//! allows it: a kubeconfig file, or a Rancher login. Only the name is ever
+//! shown; the file path and Rancher address stay in storage.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub const KEY: &str = "connections";
 
@@ -14,17 +15,15 @@ pub const LOCAL: &str = "This computer";
 pub enum Kind {
     #[default]
     File,
-    Ssh,
     Rancher,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 3] = [Kind::File, Kind::Ssh, Kind::Rancher];
+    pub const ALL: [Kind; 2] = [Kind::File, Kind::Rancher];
 
     pub fn label(self) -> &'static str {
         match self {
             Kind::File => "Kubeconfig file",
-            Kind::Ssh => "SSH server",
             Kind::Rancher => "Rancher",
         }
     }
@@ -38,47 +37,20 @@ impl Kind {
 pub struct Profile {
     pub name: String,
     pub kind: Kind,
-    /// The kubeconfig path, the SSH host, or the Rancher address.
+    /// The kubeconfig path, or the Rancher address.
     pub target: String,
     /// Rancher: the private kubeconfig written for each cluster.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
-    /// Rancher and SSH: the user name. Never shown.
+    /// Rancher: the user name, to log in again. Never shown.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub user: String,
-    /// SSH: the port; 0 is 22.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub port: u16,
-    /// SSH: a private key file on this computer.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub key: String,
-    /// SSH: the name of the password in the keychain.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub secret: String,
 }
 
-fn is_zero(n: &u16) -> bool {
-    *n == 0
-}
-
-/// The keychain name for a connection's password: readable, and different
-/// for every connection name (a hash keeps "a b" and "a-b" apart).
-pub fn secret_name(name: &str) -> String {
-    let readable: String = name.chars().take(24).map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
-    let hash = name.bytes().fold(0x811c9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x01000193));
-    format!("ssh-{readable}-{hash:08x}")
-}
-
-/// The SSH port typed in a form: empty is 22.
-pub fn port(input: &str) -> Result<u16, String> {
-    match input.trim() {
-        "" => Ok(22),
-        p => p.parse::<u16>().ok().filter(|n| *n > 0).ok_or_else(|| "The port is a number from 1 to 65535.".into()),
-    }
-}
-
+/// The saved connections; one that cannot be read (an older kind) is left out.
 pub fn parse(stored: &str) -> Vec<Profile> {
-    serde_json::from_str(stored).unwrap_or_default()
+    let list: Vec<Value> = serde_json::from_str(stored).unwrap_or_default();
+    list.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect()
 }
 
 pub fn store(profiles: &[Profile]) -> String {
@@ -107,28 +79,19 @@ mod tests {
     #[test]
     fn profiles_round_trip_and_bad_storage_is_empty() {
         let p = vec![
-            Profile { name: "prod".into(), kind: Kind::Ssh, target: "10.0.0.5".into(), files: vec![], user: "deploy".into(), port: 2222, key: String::new(), secret: secret_name("prod") },
-            Profile { name: "rancher".into(), kind: Kind::Rancher, target: "https://r.example.com".into(), files: vec!["/x/rancher-c-1.yaml".into()], user: "admin".into(), port: 0, key: String::new(), secret: String::new() },
+            Profile { name: "dev".into(), kind: Kind::File, target: "/k/dev.yaml".into(), ..Profile::default() },
+            Profile { name: "rancher".into(), kind: Kind::Rancher, target: "https://r.example.com".into(), files: vec!["/x/rancher-c-1.yaml".into()], user: "admin".into() },
         ];
         assert_eq!(parse(&store(&p)), p);
         assert!(parse("").is_empty() && parse("not json").is_empty());
-        assert_eq!(Kind::from_label("SSH server"), Some(Kind::Ssh));
-        assert_eq!(parse(r#"[{"name":"a","kind":"ssh","target":"h"}]"#)[0].port, 0, "older entries still read");
-    }
-
-    #[test]
-    fn secret_names_and_ports() {
-        assert!(secret_name("Prod EU").starts_with("ssh-prod-eu-"));
-        assert_ne!(secret_name("a b"), secret_name("a-b"));
-        assert!(secret_name(&"é".repeat(40)).len() <= 64 && secret_name("x").chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
-        assert_eq!(port(""), Ok(22));
-        assert_eq!(port(" 2222 "), Ok(2222));
-        assert!(port("0").is_err() && port("ssh").is_err() && port("70000").is_err());
+        assert_eq!(Kind::from_label("Rancher"), Some(Kind::Rancher));
+        let older = r#"[{"name":"a","kind":"ssh","target":"h"},{"name":"b","kind":"file","target":"/k"}]"#;
+        assert_eq!(parse(older).iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["b"], "an older kind is skipped, not the whole list");
     }
 
     #[test]
     fn names_are_checked() {
-        let p = vec![Profile { name: "prod".into(), kind: Kind::File, target: "/k".into(), files: vec![], user: String::new(), port: 0, key: String::new(), secret: String::new() }];
+        let p = vec![Profile { name: "prod".into(), kind: Kind::File, target: "/k".into(), ..Profile::default() }];
         assert_eq!(check_name("  staging ", &p).unwrap(), "staging");
         for bad in ["", "  ", "PROD", "this computer", &"x".repeat(41)] {
             assert!(check_name(bad, &p).is_err(), "{bad:?}");

@@ -90,6 +90,12 @@ pub fn file_name(cluster_id: &str) -> String {
     format!("rancher-{}.yaml", plain(cluster_id))
 }
 
+/// The `gitVersion` under `key` in `kubectl version -o json`, like `v1.31.2`.
+pub fn version_of(json: &str, key: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    v.get(key)?.get("gitVersion")?.as_str().map(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,5 +132,14 @@ mod tests {
         assert!(login_token(r#"{"type":"error","message":"x"}"#).is_err() && login_token("<html>").is_err());
         assert_eq!(login_error("Error from server (Unauthorized): x"), "Rancher refused the username or password.");
         assert!(expired("error: You must be logged in to the server (Unauthorized)") && !expired("connection refused"));
+    }
+
+    #[test]
+    fn versions_from_kubectl() {
+        let j = r#"{"clientVersion":{"gitVersion":"v1.31.2"},"serverVersion":{"gitVersion":"v1.30.4+rke2r1"}}"#;
+        assert_eq!(version_of(j, "clientVersion").as_deref(), Some("v1.31.2"));
+        assert_eq!(version_of(j, "serverVersion").as_deref(), Some("v1.30.4+rke2r1"));
+        assert_eq!(version_of("{}", "serverVersion"), None);
+        assert_eq!(version_of("not json", "clientVersion"), None);
     }
 }
