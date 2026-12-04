@@ -223,6 +223,8 @@ mod extension {
         ask: Option<Ask>,
         /// The number of pods being picked with − and +, before Scale.
         target: Option<u64>,
+        /// The tab shown: pods, reached, containers, conditions or yaml.
+        tab: String,
     }
 
     /// A change to the cluster, asked first.
@@ -564,7 +566,9 @@ mod extension {
             let ingresses = answers.next().and_then(Result::ok).unwrap_or_default();
             let routes = read.as_ref().map(|d| deployments::routes(&d.pod_labels, &services, &ingresses)).unwrap_or_default();
             self.pods_for(ns);
-            self.deployment = Some(OpenDeployment { id: id.to_owned(), read, routes, yaml: None, ask: None, target: None });
+            let tab = self.deployment.as_ref().filter(|o| o.id == id).map_or_else(|| "pods".to_owned(), |o| o.tab.clone());
+            let yaml = (tab == "yaml").then(|| self.one_deployment(ns, name, "yaml"));
+            self.deployment = Some(OpenDeployment { id: id.to_owned(), read, routes, yaml, ask: None, target: None, tab });
         }
 
         /// The change the user confirmed, then the page read again.
@@ -1022,10 +1026,8 @@ mod extension {
         fn deployment_view(&self, parts: &mut Vec<Node>) {
             let Some(open) = &self.deployment else { return };
             let name = open.id.split_once('/').map_or(open.id.as_str(), |(_, n)| n);
-            let yaml_label = if open.yaml.is_some() { "Hide YAML" } else { "YAML" };
             let mut actions = vec![
                 Node::Button { id: "deployment-back".into(), label: "\u{2190} Deployments".into(), primary: false },
-                Node::Button { id: "deployment-yaml".into(), label: yaml_label.into(), primary: false },
                 Node::Button { id: "redeploy".into(), label: "Redeploy".into(), primary: false },
             ];
             let d = match &open.read {
@@ -1089,14 +1091,35 @@ mod extension {
                 checked: None,
                 copy: true,
             });
-            match &open.yaml {
-                Some(Ok(yaml)) => parts.push(Node::Log { text: yaml.clone(), lines: Vec::new(), columns: Vec::new(), follow: None }),
-                Some(Err(e)) => parts.push(Node::text(e.clone(), TextStyle::Error)),
-                None => {
-                    // Details to read and copy: text wraps, a click copies a cell.
-                    let copy_table = |id: &str, columns: &[&str], rows: Vec<Row>| Node::Table { id: id.into(), columns: columns.iter().map(|c| c.to_string()).collect(), rows, selected: None, search: None, checked: None, copy: true };
-                    let hint = |title: &str| Node::row(vec![Node::text(title, TextStyle::Title), Node::text("click a cell to copy it", TextStyle::Muted)]);
-                    parts.push(hint("Containers"));
+            // The rest in tabs, the pods first: one part at a time, not one long page.
+            let owned: Vec<Pod> = self.pods.iter().filter(|p| d.owns(p)).cloned().collect();
+            let port_count: usize = open.routes.iter().map(|r| r.ports.len()).sum();
+            let tabs = [
+                ("pods", format!("Pods ({})", owned.len())),
+                ("reached", format!("Reached at ({port_count})")),
+                ("containers", format!("Containers ({})", d.containers.len())),
+                ("conditions", "Conditions".to_owned()),
+                ("yaml", "YAML".to_owned()),
+            ];
+            parts.push(Node::Tabs { id: "detail-tabs".into(), tabs: tabs.iter().map(|(id, label)| Tab { id: id.to_string(), label: label.clone() }).collect(), selected: Some(open.tab.clone()), closable: false, add: None });
+            // Details to read and copy: text wraps, a click copies a cell.
+            let copy_table = |id: &str, columns: &[&str], rows: Vec<Row>| Node::Table { id: id.into(), columns: columns.iter().map(|c| c.to_string()).collect(), rows, selected: None, search: None, checked: None, copy: true };
+            let hint = |text: &str| Node::text(text, TextStyle::Muted);
+            match open.tab.as_str() {
+                "reached" if open.routes.is_empty() => parts.push(hint("No Service selects these pods, so they are reached only by their own addresses.")),
+                "reached" => {
+                    parts.push(hint("Each Service port and Ingress rule that reaches these pods; click a cell to copy it."));
+                    let rows = open
+                        .routes
+                        .iter()
+                        .flat_map(|r| r.ports.iter().map(move |(at, to, node)| vec![r.what.clone(), r.kind.clone(), at.clone(), to.clone(), dash(node)]))
+                        .enumerate()
+                        .map(|(i, cells)| Row { id: i.to_string(), cells, status: None })
+                        .collect();
+                    parts.push(copy_table("routes", &["Name", "Type", "Address", "Goes to", "Node port"], rows));
+                }
+                "containers" => {
+                    parts.push(hint("Click a cell to copy it."));
                     let rows = d.containers.iter().map(|c| Row { id: c.name.clone(), cells: vec![c.name.clone(), c.image.clone(), dash(&c.requests), dash(&c.limits), dash(&c.probes)], status: None }).collect();
                     parts.push(copy_table("containers", &["Name", "Image", "Requests", "Limits", "Probes"], rows));
                     let ports: Vec<Row> = d
@@ -1114,28 +1137,19 @@ mod extension {
                         })
                         .collect();
                     if !ports.is_empty() {
-                        parts.push(Node::text("Container ports", TextStyle::Title));
+                        parts.push(Node::text("Ports", TextStyle::Title));
                         parts.push(copy_table("ports", &["Container", "Name", "Port", "Protocol"], ports));
                     }
-                    parts.push(Node::text("Reached at", TextStyle::Title));
-                    if open.routes.is_empty() {
-                        parts.push(Node::text("No Service selects these pods, so they are reached only by their own addresses.", TextStyle::Muted));
-                    } else {
-                        let rows = open
-                            .routes
-                            .iter()
-                            .flat_map(|r| r.ports.iter().map(move |(at, to, node)| vec![r.what.clone(), r.kind.clone(), at.clone(), to.clone(), dash(node)]))
-                            .enumerate()
-                            .map(|(i, cells)| Row { id: i.to_string(), cells, status: None })
-                            .collect();
-                        parts.push(copy_table("routes", &["Name", "Type", "Address", "Goes to", "Node port"], rows));
-                    }
-                    if !d.conditions.is_empty() {
-                        parts.push(Node::text("Conditions", TextStyle::Title));
-                        parts.push(copy_table("conditions", &["Type", "Status", "Reason", "Message"], d.condition_rows()));
-                    }
-                    let owned: Vec<Pod> = self.pods.iter().filter(|p| d.owns(p)).cloned().collect();
-                    parts.push(Node::row(vec![Node::text("Pods", TextStyle::Title), Node::text(format!("{} \u{b7} click a pod for its log", owned.len()), TextStyle::Muted)]));
+                }
+                "conditions" if d.conditions.is_empty() => parts.push(hint("The cluster reports no conditions yet.")),
+                "conditions" => parts.push(copy_table("conditions", &["Type", "Status", "Reason", "Message"], d.condition_rows())),
+                "yaml" => match &open.yaml {
+                    Some(Ok(yaml)) => parts.push(Node::Log { text: yaml.clone(), lines: Vec::new(), columns: Vec::new(), follow: None }),
+                    Some(Err(e)) => parts.push(Node::text(e.clone(), TextStyle::Error)),
+                    None => {}
+                },
+                _ => {
+                    parts.push(hint("Click a pod for its log."));
                     let table = resources::pod_table(&owned, now(), false);
                     parts.push(Node::Table { id: "deployment-pods".into(), columns: table.columns, rows: table.rows, selected: None, search: None, checked: None, copy: false });
                 }
@@ -1387,13 +1401,14 @@ mod extension {
                         s.deployment = None;
                         s.show_section();
                     }
-                    "deployment-yaml" => {
-                        let shown = s.deployment.as_ref().is_some_and(|o| o.yaml.is_some());
+                    // The YAML is read when its tab opens.
+                    "detail-tabs" => {
                         let yaml = match s.deployment.as_ref().and_then(|o| o.id.split_once('/')) {
-                            Some((ns, name)) if !shown => Some(s.one_deployment(ns, name, "yaml")),
+                            Some((ns, name)) if value == "yaml" => Some(s.one_deployment(ns, name, "yaml")),
                             _ => None,
                         };
                         if let Some(o) = &mut s.deployment {
+                            o.tab = value;
                             o.yaml = yaml;
                         }
                     }
