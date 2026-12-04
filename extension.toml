@@ -84,6 +84,38 @@ kind = "process:exec"
 command = "kubectl"
 args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since-time", "*", "--tail", "2000"]
 
+# Every pod of a namespace at once: the selector matches any pod (none
+# has the label portix-any=x), and each line names its pod and container.
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--tail", "2000"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--since", "*", "--tail", "2000"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--since-time", "*", "--tail", "2000"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--tail", "2000"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--since", "*", "--tail", "2000"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--since-time", "*", "--tail", "2000"]
+
 # Connecting: kubectl is there, and the cluster answers within 10 s.
 [[capabilities]]
 kind = "process:exec"
@@ -171,3 +203,18 @@ args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "
 kind = "ssh:exec"
 command = "kubectl"
 args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since-time", "*", "--tail", "2000"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--tail", "2000"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--since", "*", "--tail", "2000"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--since-time", "*", "--tail", "2000"]

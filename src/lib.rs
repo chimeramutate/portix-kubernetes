@@ -63,7 +63,7 @@ mod extension {
 
     use portix_extension::guest::portix::extension::{files as private_files, process, ssh, storage};
     use portix_extension::guest::{Guest, export_extension};
-    use portix_extension::ui::{Card, Field, Node, Row, Status, Step, StepState, TextStyle};
+    use portix_extension::ui::{Card, Field, Node, Row, Status, Step, StepState, Tab, TextStyle};
 
     use crate::pods::{self, Pod};
     use crate::profiles::{self, Kind, Profile};
@@ -153,7 +153,20 @@ mod extension {
         context: Option<String>,
         namespaces: Vec<String>,
         namespace: Option<String>,
+        /// The pods of `namespace`, listed at the left.
         pods: Vec<Pod>,
+        tabs: Vec<LogTab>,
+        active: usize,
+        next_tab: u32,
+        /// About the last thing done, shown above the rest.
+        notice: Option<String>,
+    }
+
+    /// A log tab: every pod of a namespace, or one pod.
+    struct LogTab {
+        id: u32,
+        namespace: String,
+        /// None: every pod of the namespace.
         pod: Option<String>,
         container: Option<String>,
         /// One of `logs::WINDOWS`.
@@ -161,10 +174,21 @@ mod extension {
         /// The time typed for "From a time…", as RFC 3339.
         from: Option<String>,
         live: bool,
-        /// The pod's log lines, with their timestamps, or why there are none.
+        /// The log lines, with their timestamps, or why there are none.
         logs: Option<Result<Vec<String>, String>>,
-        /// About the last thing done, shown above the rest.
-        notice: Option<String>,
+    }
+
+    impl LogTab {
+        fn new(id: u32, namespace: String) -> LogTab {
+            LogTab { id, namespace, pod: None, container: None, window: logs::WINDOWS[0].into(), from: None, live: false, logs: None }
+        }
+
+        fn label(&self) -> String {
+            match &self.pod {
+                Some(p) => p.clone(),
+                None => format!("All pods · {}", self.namespace),
+            }
+        }
     }
 
     thread_local! {
@@ -205,12 +229,9 @@ mod extension {
         /// Back to the server list, reading it again.
         fn list(&mut self) {
             self.loaded = true;
-            if self.window.is_empty() {
-                self.window = logs::WINDOWS[0].into();
-            }
             self.target = None;
             self.steps = None;
-            self.live = false;
+            self.tabs.clear();
             self.servers = ssh::profiles().into_iter().map(|p| (p.id, p.name, p.group)).collect();
             self.profiles = saved();
         }
@@ -237,9 +258,7 @@ mod extension {
             self.context = None;
             self.namespaces.clear();
             self.pods.clear();
-            self.pod = None;
-            self.logs = None;
-            self.live = false;
+            self.tabs.clear();
 
             let labels = ["Server", "kubectl", "Cluster"];
             let fail = |s: &mut State, mut done: Vec<Step>| {
@@ -300,6 +319,7 @@ mod extension {
             self.namespace = Some("default".into());
             self.load_namespaces();
             self.load_pods();
+            self.add_tab();
         }
 
         fn load_namespaces(&mut self) {
@@ -310,12 +330,12 @@ mod extension {
                 .unwrap_or_else(|_| self.namespace.iter().cloned().collect());
         }
 
+        fn ns(&self) -> String {
+            self.namespace.clone().unwrap_or_else(|| "default".into())
+        }
+
         fn load_pods(&mut self) {
-            self.pod = None;
-            self.logs = None;
-            self.live = false;
-            let ns = self.namespace.clone().unwrap_or_else(|| "default".into());
-            let (source, ctx) = (self.source(), self.context());
+            let (source, ctx, ns) = (self.source(), self.context(), self.ns());
             match kubectl(&source, &["--context", &ctx, "--namespace", &ns, "get", "pods", "-o", "json"]).and_then(|b| pods::parse_pods(&b)) {
                 Ok(p) => self.pods = p,
                 Err(e) => {
@@ -325,52 +345,117 @@ mod extension {
             }
         }
 
-        fn open_pod(&mut self, pod: &str) {
-            self.pod = Some(pod.to_owned());
-            self.container = self.pods.iter().find(|p| p.name == pod).and_then(|p| p.containers.first().cloned());
+        fn tab(&self) -> Option<&LogTab> {
+            self.tabs.get(self.active)
+        }
+
+        fn tab_mut(&mut self) -> Option<&mut LogTab> {
+            self.tabs.get_mut(self.active)
+        }
+
+        /// A new tab with every pod of the namespace at the left.
+        fn add_tab(&mut self) {
+            self.next_tab += 1;
+            self.tabs.push(LogTab::new(self.next_tab, self.ns()));
+            self.active = self.tabs.len() - 1;
             self.load_logs();
         }
 
-        /// kubectl logs for the selected pod and container, with `window`.
-        fn logs_since(&self, window: &[String]) -> Result<String, String> {
-            let (Some(pod), Some(container)) = (&self.pod, &self.container) else { return Err("This pod has no container.".into()) };
-            let ns = self.namespace.clone().unwrap_or_else(|| "default".into());
-            let (source, ctx) = (self.source(), self.context());
-            let mut args = vec!["--context", &ctx, "--namespace", &ns, "logs", pod, "--container", container, "--timestamps"];
-            args.extend(window.iter().map(String::as_str));
-            kubectl(&source, &args)
+        fn select_tab(&mut self, id: &str) {
+            let Some(ix) = self.tabs.iter().position(|t| t.id.to_string() == id) else { return };
+            self.active = ix;
+            // The list at the left follows the tab's namespace.
+            let ns = self.tabs[ix].namespace.clone();
+            if self.namespace.as_deref() != Some(ns.as_str()) {
+                self.namespace = Some(ns);
+                self.load_pods();
+            }
         }
 
-        /// The log again, from the time chosen.
-        fn load_logs(&mut self) {
-            if self.window == logs::FROM && self.from.is_none() {
-                self.logs = None;
-                return;
+        fn close_tab(&mut self, id: &str) {
+            let Some(ix) = self.tabs.iter().position(|t| t.id.to_string() == id) else { return };
+            self.tabs.remove(ix);
+            if self.tabs.is_empty() {
+                return self.add_tab();
             }
-            let window = logs::window_args(&self.window, self.from.as_deref());
-            self.logs = Some(self.logs_since(&window).map(|text| {
-                let mut lines = Vec::new();
-                logs::merge(&mut lines, &text);
-                lines
-            }));
+            if self.active >= ix && self.active > 0 {
+                self.active -= 1;
+            }
+            let id = self.tabs[self.active].id.to_string();
+            self.select_tab(&id);
+        }
+
+        /// The tab shows every pod of the namespace at the left.
+        fn show_all(&mut self) {
+            let ns = self.ns();
+            let Some(t) = self.tab_mut() else { return };
+            t.namespace = ns;
+            t.pod = None;
+            t.container = None;
+            self.load_logs();
+        }
+
+        fn open_pod(&mut self, pod: &str) {
+            let (ns, container) = (self.ns(), self.pods.iter().find(|p| p.name == pod).and_then(|p| p.containers.first().cloned()));
+            let Some(t) = self.tab_mut() else { return };
+            t.namespace = ns;
+            t.pod = Some(pod.to_owned());
+            t.container = container;
+            self.load_logs();
+        }
+
+        /// kubectl logs for a tab, with `window`, in time order.
+        fn logs_since(&self, tab: &LogTab, window: &[String]) -> Result<String, String> {
+            let (source, ctx) = (self.source(), self.context());
+            let mut args = vec!["--context", &ctx, "--namespace", &tab.namespace, "logs"];
+            match &tab.pod {
+                Some(pod) => {
+                    let Some(container) = &tab.container else { return Err("This pod has no container.".into()) };
+                    args.extend([pod.as_str(), "--container", container, "--timestamps"]);
+                }
+                None => args.extend(logs::ALL_PODS_ARGS),
+            }
+            args.extend(window.iter().map(String::as_str));
+            kubectl(&source, &args).map(|t| logs::sorted(&t))
+        }
+
+        /// The tab's log again, from the time chosen.
+        fn load_logs(&mut self) {
+            let Some(tab) = self.tab() else { return };
+            let loaded = if tab.window == logs::FROM && tab.from.is_none() {
+                None
+            } else {
+                let window = logs::window_args(&tab.window, tab.from.as_deref());
+                Some(self.logs_since(tab, &window).map(|text| {
+                    let mut lines = Vec::new();
+                    logs::merge(&mut lines, &text);
+                    lines
+                }))
+            };
+            if let Some(t) = self.tab_mut() {
+                t.logs = loaded;
+            }
         }
 
         /// A live log's tick: the lines since the newest one shown.
         fn follow(&mut self) {
-            let Some(Ok(lines)) = &self.logs else { return };
+            let Some(tab) = self.tab() else { return };
+            let Some(Ok(lines)) = &tab.logs else { return };
             let window: Vec<String> = match logs::last_time(lines) {
                 Some(t) => vec!["--since-time".into(), t.into(), "--tail".into(), logs::LINES_ARG.into()],
                 None => vec!["--since".into(), "5s".into(), "--tail".into(), logs::LINES_ARG.into()],
             };
-            match self.logs_since(&window) {
+            let got = self.logs_since(tab, &window);
+            let Some(t) = self.tab_mut() else { return };
+            match got {
                 Ok(text) => {
-                    if let Some(Ok(lines)) = &mut self.logs {
+                    if let Some(Ok(lines)) = &mut t.logs {
                         logs::merge(lines, &text);
                     }
                 }
                 // The pod went away or the cluster stopped answering: stop following and say why.
                 Err(e) => {
-                    self.live = false;
+                    t.live = false;
                     self.notice = Some(format!("Live log stopped: {e}"));
                 }
             }
@@ -510,6 +595,8 @@ mod extension {
                 Node::Select { id: "context".into(), label: "Context".into(), options: self.contexts.iter().map(|c| c.name.clone()).collect(), selected: self.context.clone() },
                 Node::Select { id: "namespace".into(), label: "Namespace".into(), options: self.namespaces.clone(), selected: self.namespace.clone() },
             ];
+            let all = self.tab().is_some_and(|t| t.pod.is_none() && Some(&t.namespace) == self.namespace.as_ref());
+            parts.push(Node::Button { id: "all".into(), label: "Logs of all pods".into(), primary: !all });
             if self.pods.is_empty() {
                 parts.push(Node::text(format!("No pods in {}.", self.namespace.as_deref().unwrap_or("this namespace")), TextStyle::Muted));
             } else {
@@ -524,7 +611,7 @@ mod extension {
                             Row { cells: row.cells.into_iter().take(2).collect(), ..row }
                         })
                         .collect(),
-                    selected: self.pod.clone(),
+                    selected: self.tab().filter(|t| Some(&t.namespace) == self.namespace.as_ref()).and_then(|t| t.pod.clone()),
                     search: Some("Search pods".into()),
                 });
             }
@@ -569,37 +656,50 @@ mod extension {
             parts
         }
 
-        /// The right side: the pod's log.
+        /// The right side: the log tabs, and the open one's log.
         fn main(&self, now: i64) -> Vec<Node> {
             let mut parts = Vec::new();
             self.notice(&mut parts);
-            let Some(pod) = self.pod.as_ref().and_then(|n| self.pods.iter().find(|p| &p.name == n)) else {
-                parts.push(Node::Empty { title: "Pick a pod".into(), text: "Its log shows here. Search the list at the left to find one.".into() });
-                return parts;
-            };
-            let age = pod.row(now).cells.get(4).cloned().unwrap_or_default();
-            let status = match pod.severity() {
-                Status::Ok => TextStyle::Muted,
-                _ => TextStyle::Error,
-            };
-            parts.push(Node::text(pod.name.clone(), TextStyle::Title));
-            parts.push(Node::text(format!("{} · ready {} · {} restarts · {age} old", pod.status, pod.ready, pod.restarts), status));
-            parts.push(Node::row(vec![
-                Node::Select { id: "container".into(), label: "Container".into(), options: pod.containers.clone(), selected: self.container.clone() },
-                Node::Select { id: "window".into(), label: "Time (UTC)".into(), options: logs::WINDOWS.iter().map(|w| w.to_string()).collect(), selected: Some(self.window.clone()) },
-                Node::Button { id: "live".into(), label: if self.live { "Live: on".into() } else { "Live: off".into() }, primary: self.live },
-            ]));
-            if self.window == logs::FROM {
+            let Some(tab) = self.tab() else { return parts };
+            parts.push(Node::Tabs {
+                id: "tabs".into(),
+                tabs: self.tabs.iter().map(|t| Tab { id: t.id.to_string(), label: t.label() }).collect(),
+                selected: Some(tab.id.to_string()),
+                closable: true,
+                add: Some("New tab".into()),
+            });
+            let pod = tab.pod.as_ref().and_then(|n| self.pods.iter().find(|p| &p.name == n && Some(&tab.namespace) == self.namespace.as_ref()));
+            match (&tab.pod, pod) {
+                (Some(name), Some(pod)) => {
+                    let age = pod.row(now).cells.get(4).cloned().unwrap_or_default();
+                    let status = match pod.severity() {
+                        Status::Ok => TextStyle::Muted,
+                        _ => TextStyle::Error,
+                    };
+                    parts.push(Node::text(name.clone(), TextStyle::Title));
+                    parts.push(Node::text(format!("{} · ready {} · {} restarts · {age} old · {}", pod.status, pod.ready, pod.restarts, tab.namespace), status));
+                }
+                (Some(name), None) => parts.push(Node::text(format!("{name} · {}", tab.namespace), TextStyle::Title)),
+                (None, _) => parts.push(Node::text(format!("All pods in {}", tab.namespace), TextStyle::Title)),
+            }
+            let mut controls = Vec::new();
+            if let Some(pod) = pod {
+                controls.push(Node::Select { id: "container".into(), label: "Container".into(), options: pod.containers.clone(), selected: tab.container.clone() });
+            }
+            controls.push(Node::Select { id: "window".into(), label: "Time (UTC)".into(), options: logs::WINDOWS.iter().map(|w| w.to_string()).collect(), selected: Some(tab.window.clone()) });
+            controls.push(Node::Button { id: "live".into(), label: if tab.live { "Live: on".into() } else { "Live: off".into() }, primary: tab.live });
+            parts.push(Node::row(controls));
+            if tab.window == logs::FROM {
                 parts.push(Node::Form {
                     id: "from".into(),
-                    fields: vec![Field { name: "time".into(), label: "From (UTC)".into(), placeholder: self.from.clone().unwrap_or_else(|| "2026-12-04 09:30".into()), secret: false }],
+                    fields: vec![Field { name: "time".into(), label: "From (UTC)".into(), placeholder: tab.from.clone().unwrap_or_else(|| "2026-12-04 09:30".into()), secret: false }],
                     submit: "Show".into(),
                 });
             }
-            parts.push(match &self.logs {
+            parts.push(match &tab.logs {
                 None => Node::text("Type a time to show the log from.", TextStyle::Muted),
-                Some(Ok(lines)) if lines.is_empty() && !self.live => Node::Empty { title: "No log lines".into(), text: "Nothing was written in this time. Pick a longer time, or turn Live on to wait for new lines.".into() },
-                Some(Ok(lines)) => Node::Log { text: logs::shown(lines), follow: self.live.then(|| "tick".into()) },
+                Some(Ok(lines)) if lines.is_empty() && !tab.live => Node::Empty { title: "No log lines".into(), text: "Nothing was written in this time. Pick a longer time, or turn Live on to wait for new lines.".into() },
+                Some(Ok(lines)) => Node::Log { text: logs::shown(lines), follow: tab.live.then(|| "tick".into()) },
                 Some(Err(e)) => Node::text(e.clone(), TextStyle::Error),
             });
             parts
@@ -717,29 +817,47 @@ mod extension {
                         s.context = Some(value);
                         s.load_namespaces();
                         s.load_pods();
+                        s.tabs.clear();
+                        s.add_tab();
                     }
+                    // A namespace shows its pods, and the tab their logs.
                     "namespace" => {
                         s.namespace = Some(value);
                         s.load_pods();
+                        s.show_all();
                     }
+                    "all" => s.show_all(),
                     "pods" => s.open_pod(&value),
+                    "tabs" => s.select_tab(&value),
+                    "tabs-close" => s.close_tab(&value),
+                    "tabs-add" => s.add_tab(),
                     "container" => {
-                        s.container = Some(value);
+                        if let Some(t) = s.tab_mut() {
+                            t.container = Some(value);
+                        }
                         s.load_logs();
                     }
                     "window" => {
-                        s.window = value;
+                        if let Some(t) = s.tab_mut() {
+                            t.window = value;
+                        }
                         s.load_logs();
                     }
                     "from" => match logs::parse_from(&field(&value, "time")) {
-                        Ok(t) => {
-                            s.from = Some(t);
+                        Ok(time) => {
+                            if let Some(t) = s.tab_mut() {
+                                t.from = Some(time);
+                            }
                             s.load_logs();
                         }
                         Err(e) => s.notice = Some(e),
                     },
-                    "live" => s.live = !s.live,
-                    "tick" if s.live => s.follow(),
+                    "live" => {
+                        if let Some(t) = s.tab_mut() {
+                            t.live = !t.live;
+                        }
+                    }
+                    "tick" if s.tab().is_some_and(|t| t.live) => s.follow(),
                     _ => {}
                 }
             })

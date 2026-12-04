@@ -40,9 +40,44 @@ pub fn parse_from(input: &str) -> Result<String, String> {
     if ok { Ok(format!("{date}T{}:{}:{}Z", h[0], h[1], h[2])) } else { Err("Type the time as 2026-12-04 09:30, in UTC.".into()) }
 }
 
+/// Matches every pod: a pod without this label is "not x", so kubectl
+/// logs all the pods of a namespace in one call.
+pub const ALL_PODS: &str = "portix-any!=x";
+
+/// kubectl's arguments for every pod of a namespace, before the time ones:
+/// each line starts with `[pod/<name>/<container>]`, and a pod that cannot
+/// give its log (still starting) does not stop the others.
+pub const ALL_PODS_ARGS: [&str; 6] = ["--selector", ALL_PODS, "--all-containers", "--prefix", "--ignore-errors", "--timestamps"];
+
+/// A line's `[pod/name/container] ` prefix, if `--prefix` added one, and the rest.
+fn split_prefix(line: &str) -> (&str, &str) {
+    match line.strip_prefix('[').and_then(|r| r.split_once("] ")) {
+        Some((p, rest)) if p.starts_with("pod/") => (&line[..p.len() + 2], rest),
+        _ => ("", line),
+    }
+}
+
 /// A line's timestamp, if it has one.
 fn time_of(line: &str) -> Option<&str> {
+    let (_, line) = split_prefix(line);
     line.split_once(' ').map(|(t, _)| t).filter(|t| t.len() >= 20 && t.as_bytes()[4] == b'-' && t.ends_with('Z'))
+}
+
+/// The lines of kubectl's output in time order: several pods come one pod
+/// after another. A line without a time stays after the one before it.
+pub fn sorted(text: &str) -> String {
+    let mut last = "";
+    let mut lines: Vec<(&str, &str)> = text
+        .lines()
+        .map(|l| {
+            if let Some(t) = time_of(l) {
+                last = t;
+            }
+            (last, l)
+        })
+        .collect();
+    lines.sort_by(|a, b| a.0.cmp(b.0));
+    lines.into_iter().map(|(_, l)| format!("{l}\n")).collect()
 }
 
 /// The newest line's time: where a live log asks from next.
@@ -72,12 +107,18 @@ pub fn merge(lines: &mut Vec<String>, new: &str) {
 pub fn shown(lines: &[String]) -> String {
     let mut out = String::new();
     for l in lines {
+        let (prefix, rest) = split_prefix(l);
         match time_of(l) {
             Some(t) => {
                 out.push_str(&t[5..10]);
                 out.push(' ');
                 out.push_str(&t[11..19]);
-                out.push_str(&l[t.len()..]);
+                // `[pod/web-1/web]` reads as `web-1/web`.
+                if !prefix.is_empty() {
+                    out.push(' ');
+                    out.push_str(&prefix[5..prefix.len() - 1]);
+                }
+                out.push_str(&rest[t.len()..]);
             }
             None => out.push_str(l),
         }
@@ -118,6 +159,18 @@ mod tests {
         let mut many: Vec<String> = Vec::new();
         merge(&mut many, &"x\n".repeat(LINES + 10));
         assert_eq!(many.len(), LINES);
+    }
+
+    #[test]
+    fn all_pods_read_as_one_stream() {
+        let text = "[pod/web-1/web] 2026-12-04T10:00:03Z c\n[pod/web-1/web] 2026-12-04T10:00:05Z e\n[pod/api-2/api] 2026-12-04T10:00:01Z a\n[pod/api-2/api] 2026-12-04T10:00:04Z d\n  at stack\n";
+        let lines: Vec<String> = sorted(text).lines().map(str::to_owned).collect();
+        assert_eq!(shown(&lines), "12-04 10:00:01 api-2/api a\n12-04 10:00:03 web-1/web c\n12-04 10:00:04 api-2/api d\n  at stack\n12-04 10:00:05 web-1/web e\n");
+        assert_eq!(last_time(&lines), Some("2026-12-04T10:00:05Z"));
+        let mut kept = lines.clone();
+        merge(&mut kept, "[pod/web-1/web] 2026-12-04T10:00:05Z e\n[pod/api-2/api] 2026-12-04T10:00:05Z f\n");
+        assert_eq!(kept.len(), lines.len() + 1, "the repeated line is skipped, the other pod's is kept");
+        assert_eq!(split_prefix("[not a pod] x"), ("", "[not a pod] x"));
     }
 
     #[test]
