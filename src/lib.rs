@@ -732,11 +732,18 @@ mod extension {
                     })
                     .collect();
                 // A pod that cannot give its log (still starting) is left out, as --ignore-errors does.
-                let answers = kubectl_all(&source, calls);
-                let texts: Vec<&str> = answers.iter().filter_map(|a| a.as_ref().ok()).map(String::as_str).collect();
-                return match answers.iter().find_map(|a| a.as_ref().err()) {
-                    Some(e) if texts.iter().all(|t| t.trim().is_empty()) => Err(e.clone()),
-                    _ => Ok(logs::sorted_newest(&texts)),
+                // Eight pods at a time, keeping only the newest lines between, so many
+                // pods' whole logs are never held at once.
+                let (mut kept, mut error) = (String::new(), None);
+                for chunk in calls.chunks(8) {
+                    let answers = kubectl_all(&source, chunk.to_vec());
+                    error = error.or_else(|| answers.iter().find_map(|a| a.as_ref().err()).cloned());
+                    let texts: Vec<&str> = std::iter::once(kept.as_str()).chain(answers.iter().filter_map(|a| a.as_ref().ok()).map(String::as_str)).collect();
+                    kept = logs::sorted_newest(&texts);
+                }
+                return match error {
+                    Some(e) if kept.trim().is_empty() => Err(e),
+                    _ => Ok(kept),
                 };
             }
             let mut args = vec!["--context", &ctx, "--namespace", &tab.namespace, "logs"];

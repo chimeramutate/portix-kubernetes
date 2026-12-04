@@ -124,11 +124,23 @@ pub fn merge(lines: &mut Vec<String>, new: &str) {
             _ => false,
         };
         if !repeat {
-            lines.push(line.to_owned());
+            lines.push(keep(line));
         }
     }
     let extra = lines.len().saturating_sub(LINES);
     lines.drain(..extra);
+}
+
+/// Most bytes of a line kept: more than [`CLIP`] characters shown, and a few
+/// huge lines cannot fill the extension's memory.
+const LINE_BYTES: usize = 16 * 1024;
+
+fn keep(line: &str) -> String {
+    let mut end = line.len().min(LINE_BYTES);
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    line[..end].to_owned()
 }
 
 /// The lines as shown: kubectl's time (Portix shows it in local time),
@@ -275,6 +287,14 @@ pub fn no_pods(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_huge_line_is_kept_clipped() {
+        let mut lines = Vec::new();
+        merge(&mut lines, &format!("2026-12-04T10:00:01.000000001Z {}\n", "é".repeat(LINE_BYTES)));
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].len() <= LINE_BYTES && lines[0].starts_with("2026-12-04T10:00:01"));
+    }
 
     #[test]
     fn many_logs_keep_the_newest_lines_in_time_order() {
