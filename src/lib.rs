@@ -96,6 +96,30 @@ mod extension {
         if out.status == 0 { Ok(out.stdout) } else { Err(crate::short_error(&out.stderr)) }
     }
 
+    /// Several kubectl runs for `source` at once; the answers in the same order.
+    fn kubectl_all(source: &Source, calls: Vec<Vec<String>>) -> Vec<Result<String, String>> {
+        match source {
+            Source::Server(id) => {
+                let calls = calls.into_iter().map(|args| ssh::Call { command: "kubectl".into(), args }).collect::<Vec<_>>();
+                ssh::run_all(id, &calls).into_iter().map(|r| r.map_err(|e| crate::short_error(&e))).collect()
+            }
+            _ => {
+                let calls = calls
+                    .into_iter()
+                    .map(|args| match source {
+                        Source::File(f) => ["--kubeconfig".to_owned(), f.clone()].into_iter().chain(args).collect(),
+                        _ => args,
+                    })
+                    .map(|args| process::Call { command: "kubectl".into(), args })
+                    .collect::<Vec<_>>();
+                process::run_all(&calls)
+                    .into_iter()
+                    .map(|r| r.and_then(|out| if out.status == 0 { Ok(out.stdout) } else { Err(crate::short_error(&out.stderr)) }))
+                    .collect()
+            }
+        }
+    }
+
     /// What a card opens: this computer, an SSH profile, or a saved connection.
     #[derive(Clone, PartialEq)]
     enum Target {
@@ -588,6 +612,25 @@ mod extension {
         /// kubectl logs for a tab, with `window`, in time order.
         fn logs_since(&self, tab: &LogTab, window: &[String]) -> Result<String, String> {
             let (source, ctx) = (self.source(), self.context());
+            // Every pod: each on its own, all at once, when the pods are known.
+            if tab.pod.is_none() && self.pods_of == tab.namespace {
+                let calls: Vec<Vec<String>> = self
+                    .pods
+                    .iter()
+                    .filter(|p| p.namespace == tab.namespace)
+                    .map(|p| {
+                        let head = ["--context", &ctx, "--namespace", &tab.namespace, "logs", &p.name, "--all-containers", "--prefix", "--timestamps"];
+                        head.iter().map(|a| a.to_string()).chain(window.iter().cloned()).collect()
+                    })
+                    .collect();
+                // A pod that cannot give its log (still starting) is left out, as --ignore-errors does.
+                let answers = kubectl_all(&source, calls);
+                let text = answers.iter().filter_map(|a| a.as_ref().ok()).map(String::as_str).collect::<Vec<_>>().join("\n");
+                return match answers.iter().find_map(|a| a.as_ref().err()) {
+                    Some(e) if text.is_empty() => Err(e.clone()),
+                    _ => Ok(logs::sorted(&text)),
+                };
+            }
             let mut args = vec!["--context", &ctx, "--namespace", &tab.namespace, "logs"];
             match &tab.pod {
                 Some(pod) => {

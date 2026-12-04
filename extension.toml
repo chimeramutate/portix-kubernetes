@@ -96,6 +96,27 @@ kind = "process:exec"
 command = "kubectl"
 args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--since-time", "*", "--tail", "2000"]
 
+# Or each pod on its own, several at once: one slow pod does not hold up the rest.
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "*", "--all-containers", "--prefix", "--timestamps", "--tail", "2000"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "*", "--all-containers", "--prefix", "--timestamps", "--since|--since-time", "*", "--tail", "2000"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "*", "--all-containers", "--prefix", "--timestamps", "--tail", "2000"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "*", "--all-containers", "--prefix", "--timestamps", "--since|--since-time", "*", "--tail", "2000"]
+
 # Connecting: kubectl is there, and the cluster answers within 10 s.
 [[capabilities]]
 kind = "process:exec"
@@ -188,6 +209,16 @@ args = ["--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!
 kind = "ssh:exec"
 command = "kubectl"
 args = ["--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--since-time", "*", "--tail", "2000"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "*", "--all-containers", "--prefix", "--timestamps", "--tail", "2000"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "*", "--all-containers", "--prefix", "--timestamps", "--since|--since-time", "*", "--tail", "2000"]
 
 # Listing what the cluster browser shows: one kind at a time, in a
 # namespace or in all of them (`a|b|c` is exactly one of those words).
