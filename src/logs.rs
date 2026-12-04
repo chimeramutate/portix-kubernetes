@@ -117,7 +117,7 @@ pub fn merge(lines: &mut Vec<String>, new: &str) {
 /// the level, the pod and container for a namespace's log, and the
 /// message without the app's own time and level, which have their columns.
 pub fn shown(lines: &[String]) -> Vec<LogLine> {
-    lines
+    let mut shown: Vec<LogLine> = lines
         .iter()
         .map(|l| {
             let (prefix, rest) = split_prefix(l);
@@ -133,9 +133,33 @@ pub fn shown(lines: &[String]) -> Vec<LogLine> {
                 None => (level(text), text),
             };
             let (level, status) = found.map_or((String::new(), None), |(word, s)| (word.to_owned(), Some(s)));
-            LogLine { time, level, source, text: text.to_owned(), status }
+            LogLine { time, level, source, text: clip(text), status }
         })
-        .collect()
+        .collect();
+    // Portix draws a view of at most 4 MB: past the budget, the oldest lines go.
+    // Counted as sent, escapes and all: a JSON log's quotes double in size.
+    let size = |l: &LogLine| serde_json::to_string(l).map_or(0, |j| j.len() + 1);
+    let mut total: usize = shown.iter().map(size).sum();
+    let mut drop = 0;
+    while total > BUDGET && drop < shown.len() {
+        total -= size(&shown[drop]);
+        drop += 1;
+    }
+    shown.drain(..drop);
+    shown
+}
+
+/// Most characters of a message shown; a longer one ends in `…`.
+pub const CLIP: usize = 2000;
+
+/// Bytes of log lines sent to Portix at most, under its 4 MB for a view.
+const BUDGET: usize = 3 * 1024 * 1024;
+
+fn clip(text: &str) -> String {
+    match text.char_indices().nth(CLIP) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
 }
 
 /// The text after an app's own time at its start, like
@@ -276,6 +300,21 @@ mod tests {
         merge(&mut kept, "[pod/web-1/web] 2026-12-04T10:00:05Z e\n[pod/api-2/api] 2026-12-04T10:00:05Z f\n");
         assert_eq!(kept.len(), lines.len() + 1, "the repeated line is skipped, the other pod's is kept");
         assert_eq!(split_prefix("[not a pod] x"), ("", "[not a pod] x"));
+    }
+
+    #[test]
+    fn long_lines_are_clipped_and_the_log_stays_under_portixs_limit() {
+        let long = format!("2026-12-04T10:00:01Z {}", "é".repeat(CLIP + 10));
+        let one = shown(&[long]);
+        assert_eq!(one[0].text.chars().count(), CLIP + 1);
+        assert!(one[0].text.ends_with('…'));
+        let many: Vec<String> = (0..LINES).map(|i| format!("2026-12-04T10:00:01Z {i} {}", "x".repeat(CLIP))).collect();
+        let kept = shown(&many);
+        assert!(kept.len() < LINES && kept.last().unwrap().text.starts_with(&format!("{} ", LINES - 1)), "the newest lines are kept");
+        let size: usize = kept.iter().map(|l| serde_json::to_string(l).unwrap().len() + 1).sum();
+        assert!(size <= BUDGET);
+        let quoted: Vec<String> = (0..LINES).map(|_| format!("2026-12-04T10:00:01Z {}", "\"".repeat(CLIP))).collect();
+        assert!(serde_json::to_string(&shown(&quoted)).unwrap().len() < 4 * 1024 * 1024, "escaped quotes count too");
     }
 
     #[test]
