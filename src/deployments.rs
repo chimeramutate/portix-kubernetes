@@ -1,5 +1,5 @@
-//! One deployment, read for its detail page: how many pods it wants and
-//! has, what it runs, its conditions, and which pods are its own.
+//! One deployment or statefulset, read for its detail page: how many pods
+//! it wants and has, what it runs, its conditions, and which pods are its own.
 
 use portix_extension::ui::{Row, Status};
 use serde_json::Value;
@@ -8,6 +8,8 @@ use crate::pods::{Pod, text};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Deployment {
+    /// Deployment or StatefulSet.
+    pub kind: String,
     pub name: String,
     pub namespace: String,
     pub created: String,
@@ -33,6 +35,13 @@ pub struct Deployment {
     pub selector: Vec<(String, String)>,
     /// Available, Progressing…: (type, status, reason, message).
     pub conditions: Vec<(String, String, String, String)>,
+    /// A statefulset's: the Service naming its pods, Parallel or OrderedReady,
+    /// the ordinal below which pods keep the old version, and each volume
+    /// claim its pods get: (name, size, storage class, access modes).
+    pub service: String,
+    pub pod_policy: String,
+    pub partition: String,
+    pub claims: Vec<(String, String, String, String)>,
 }
 
 /// A container of the pod template, in words.
@@ -90,12 +99,15 @@ fn container(c: &Value) -> Container {
     }
 }
 
-/// `kubectl get deployment NAME -o json` into a deployment.
+/// `kubectl get deployment|statefulset NAME -o json` into a deployment.
 pub fn parse(body: &str) -> Result<Deployment, String> {
     let d: Value = serde_json::from_str(body).map_err(|e| format!("The cluster answered something unexpected: {e}"))?;
     let n = |path: &[&str]| path.iter().fold(&d, |v, k| &v[k]).as_u64().unwrap_or(0);
     let pairs = |v: &Value| v.as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_owned())).collect()).unwrap_or_default();
+    // A deployment's `strategy` is a statefulset's `updateStrategy`.
+    let strategy = if d["spec"]["strategy"].is_null() { &d["spec"]["updateStrategy"] } else { &d["spec"]["strategy"] };
     Ok(Deployment {
+        kind: text(&d, &["kind"]),
         name: text(&d, &["metadata", "name"]),
         namespace: text(&d, &["metadata", "namespace"]),
         created: text(&d, &["metadata", "creationTimestamp"]),
@@ -103,17 +115,31 @@ pub fn parse(body: &str) -> Result<Deployment, String> {
         ready: n(&["status", "readyReplicas"]),
         updated: n(&["status", "updatedReplicas"]),
         available: n(&["status", "availableReplicas"]),
-        strategy: text(&d, &["spec", "strategy", "type"]),
+        strategy: text(strategy, &["type"]),
         images: d["spec"]["template"]["spec"]["containers"].as_array().map(|cs| cs.iter().map(|c| (text(c, &["name"]), text(c, &["image"]))).collect()).unwrap_or_default(),
         containers: d["spec"]["template"]["spec"]["containers"].as_array().map(|cs| cs.iter().map(container).collect()).unwrap_or_default(),
         pod_labels: pairs(&d["spec"]["template"]["metadata"]["labels"]),
-        surge: value_text(&d["spec"]["strategy"]["rollingUpdate"]["maxSurge"]),
-        unavailable: value_text(&d["spec"]["strategy"]["rollingUpdate"]["maxUnavailable"]),
-        revision: text(&d, &["metadata", "annotations", "deployment.kubernetes.io/revision"]),
+        surge: value_text(&strategy["rollingUpdate"]["maxSurge"]),
+        unavailable: value_text(&strategy["rollingUpdate"]["maxUnavailable"]),
+        revision: Some(text(&d, &["metadata", "annotations", "deployment.kubernetes.io/revision"])).filter(|r| !r.is_empty()).unwrap_or_else(|| text(&d, &["status", "updateRevision"])),
         selector: pairs(&d["spec"]["selector"]["matchLabels"]),
         conditions: d["status"]["conditions"]
             .as_array()
             .map(|cs| cs.iter().map(|c| (text(c, &["type"]), text(c, &["status"]), text(c, &["reason"]), text(c, &["message"]))).collect())
+            .unwrap_or_default(),
+        service: text(&d, &["spec", "serviceName"]),
+        pod_policy: text(&d, &["spec", "podManagementPolicy"]),
+        partition: value_text(&strategy["rollingUpdate"]["partition"]),
+        claims: d["spec"]["volumeClaimTemplates"]
+            .as_array()
+            .map(|cs| {
+                cs.iter()
+                    .map(|c| {
+                        let modes = c["spec"]["accessModes"].as_array().map(|m| m.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+                        (text(c, &["metadata", "name"]), text(c, &["spec", "resources", "requests", "storage"]), text(c, &["spec", "storageClassName"]), modes)
+                    })
+                    .collect()
+            })
             .unwrap_or_default(),
     })
 }
@@ -228,6 +254,19 @@ mod tests {
         assert_eq!(rows[0].cells[2], "MinimumReplicasUnavailable");
         assert_eq!(rows[0].status, Some(Status::Warning));
         assert!(parse("nope").is_err());
+    }
+
+    #[test]
+    fn a_statefulset_reads_its_update_strategy_service_and_claims() {
+        let d = parse(r#"{"kind":"StatefulSet","metadata":{"name":"db","namespace":"default"},
+            "spec":{"replicas":3,"serviceName":"db","podManagementPolicy":"OrderedReady","selector":{"matchLabels":{"app":"db"}},
+              "updateStrategy":{"type":"RollingUpdate","rollingUpdate":{"partition":1}},
+              "volumeClaimTemplates":[{"metadata":{"name":"data"},"spec":{"accessModes":["ReadWriteOnce"],"storageClassName":"fast","resources":{"requests":{"storage":"10Gi"}}}}],
+              "template":{"spec":{"containers":[{"name":"pg","image":"postgres:16"}]}}},
+            "status":{"readyReplicas":3,"updatedReplicas":2,"availableReplicas":3,"updateRevision":"db-7b9c"}}"#).unwrap();
+        assert_eq!((d.kind.as_str(), d.strategy.as_str(), d.partition.as_str(), d.revision.as_str()), ("StatefulSet", "RollingUpdate", "1", "db-7b9c"));
+        assert_eq!((d.service.as_str(), d.pod_policy.as_str()), ("db", "OrderedReady"));
+        assert_eq!(d.claims, [("data".into(), "10Gi".into(), "fast".into(), "ReadWriteOnce".into())]);
     }
 
     #[test]

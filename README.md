@@ -17,7 +17,7 @@ Kubernetes for [Portix](https://portix.netlify.app/): pick a server, watch it co
   - **Config**: ConfigMaps, and Secrets by name and type only; their values are never read.
   - **Storage**: PVCs, PVs.
   - Each is a table you can search, with what is failing or not ready in color. Only the rows in view are drawn, so long lists stay quick.
-- **A deployment** opens from its table: how many pods are ready, up to date and available, its images, its conditions, and its pods (click one for its log). **YAML** shows it as the cluster has it. Two changes, each asked first: **Redeploy** replaces its pods one by one, and **Scale** sets its number of pods (0 to 100).
+- **A deployment or statefulset** opens from its table: how many pods are ready, up to date and available and how it rolls out, then tabs for its pods (click one for its log), where it is reached, its containers and ports, a statefulset's storage, its conditions, and its **YAML** as the cluster has it. Two changes, each asked first: **Redeploy** replaces its pods one by one, and **Scale** sets its number of pods (0 to 100). Ticked ones in the table are redeployed together.
 - **Logs** open in tabs, each with its own namespace and pod:
   - A tab shows the logs of **all the namespace's pods** at once, in time order. The time and the pod and container have their own columns, and error and warning lines are colored.
   - Clicking a pod in **Pods**, or picking one in the tab, shows that pod and one of its containers.
@@ -27,7 +27,7 @@ Kubernetes for [Portix](https://portix.netlify.app/): pick a server, watch it co
 
 It runs **your own `kubectl`**, through Portix: on your computer with the `process:exec` capability, and on a server you allowed with `ssh:exec`, where Portix quotes every argument for the server's shell. The extension never reads a kubeconfig, a token or a password itself. For a kubeconfig file or a Rancher cluster, each command gets `--kubeconfig <file>` first.
 
-`extension.toml` lists each command it may run, exactly, and Portix refuses anything else. All of them only read, except the two a deployment's page offers, which run only once you confirm them:
+`extension.toml` lists each command it may run, exactly, and Portix refuses anything else. All of them only read, except the two a deployment's or statefulset's page offers, which run only once you confirm them:
 
 ```text
 kubectl version --client -o json
@@ -41,9 +41,9 @@ kubectl --context * --namespace * get secrets -o custom-columns=NAMESPACE:…,NA
 kubectl --context * --namespace * logs * --container * --timestamps --tail 2000
 kubectl --context * --namespace * logs --selector portix-any!=x --all-containers --prefix --ignore-errors --timestamps --tail 2000
 kubectl --context * --namespace * logs * --all-containers --prefix --timestamps --tail 2000
-kubectl --context * --namespace * get deployment * -o json|yaml
-kubectl --context * --namespace * rollout restart deployment *     # Redeploy, confirmed
-kubectl --context * --namespace * scale deployment * --replicas *  # Scale, confirmed
+kubectl --context * --namespace * get deployment|statefulset * -o json|yaml
+kubectl --context * --namespace * rollout restart deployment|statefulset *     # Redeploy, confirmed
+kubectl --context * --namespace * scale deployment|statefulset * --replicas *  # Scale, confirmed
 ```
 
 `<kind>` is one of pods, deployments, statefulsets, daemonsets, jobs, cronjobs, services, ingresses, horizontalpodautoscalers, configmaps, persistentvolumeclaims or events, written in `extension.toml` as `pods|deployments|…`: exactly one of those words. Secrets come with only their namespace, name, type and age; `get secrets -o json` is not allowed, so their values never reach the extension.

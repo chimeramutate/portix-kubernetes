@@ -99,6 +99,16 @@ mod extension {
     }
 
     /// Several kubectl runs for `source` at once; the answers in the same order.
+    /// What kubectl calls one of a section's items, for a section with a
+    /// page, a redeploy and a scale: deployments and statefulsets.
+    fn workload(section: &str) -> Option<&'static str> {
+        match section {
+            "deployments" => Some("deployment"),
+            "statefulsets" => Some("statefulset"),
+            _ => None,
+        }
+    }
+
     fn kubectl_all(source: &Source, calls: Vec<Vec<String>>) -> Vec<Result<String, String>> {
         match source {
             Source::Server(id) => {
@@ -214,6 +224,8 @@ mod extension {
     /// A deployment's page: what was read, its YAML when shown, and a change
     /// waiting for the user to confirm it.
     struct OpenDeployment {
+        /// What kubectl calls it: deployment or statefulset.
+        kind: &'static str,
         /// `namespace/name`.
         id: String,
         read: Result<Deployment, String>,
@@ -547,19 +559,19 @@ mod extension {
             }
         }
 
-        /// kubectl's answer for one deployment, as JSON or YAML.
-        fn one_deployment(&self, ns: &str, name: &str, format: &str) -> Result<String, String> {
+        /// kubectl's answer for one deployment or statefulset, as JSON or YAML.
+        fn one_deployment(&self, kind: &str, ns: &str, name: &str, format: &str) -> Result<String, String> {
             let (source, ctx) = (self.source(), self.context());
-            kubectl(&source, &["--context", &ctx, "--namespace", ns, "get", "deployment", name, "-o", format])
+            kubectl(&source, &["--context", &ctx, "--namespace", ns, "get", kind, name, "-o", format])
         }
 
-        /// A deployment's page, by `namespace/name`, read again.
-        fn open_deployment(&mut self, id: &str) {
+        /// A deployment's or statefulset's page, by `namespace/name`, read again.
+        fn open_deployment(&mut self, kind: &'static str, id: &str) {
             let Some((ns, name)) = id.split_once('/') else { return };
             // The deployment and what may reach it, asked together.
             let (source, ctx) = (self.source(), self.context());
             let with_context = |args: Vec<String>| ["--context".to_owned(), ctx.clone()].into_iter().chain(args).collect::<Vec<_>>();
-            let one = ["--namespace", ns, "get", "deployment", name, "-o", "json"].map(String::from).to_vec();
+            let one = ["--namespace", ns, "get", kind, name, "-o", "json"].map(String::from).to_vec();
             let mut answers = kubectl_all(&source, vec![with_context(one), with_context(resources::args("services", ns)), with_context(resources::args("ingresses", ns))]).into_iter();
             let read = answers.next().unwrap_or_else(|| Err("Nothing ran.".into())).and_then(|b| deployments::parse(&b));
             let services = answers.next().and_then(Result::ok).unwrap_or_default();
@@ -567,15 +579,15 @@ mod extension {
             let routes = read.as_ref().map(|d| deployments::routes(&d.pod_labels, &services, &ingresses)).unwrap_or_default();
             self.pods_for(ns);
             let tab = self.deployment.as_ref().filter(|o| o.id == id).map_or_else(|| "pods".to_owned(), |o| o.tab.clone());
-            let yaml = (tab == "yaml").then(|| self.one_deployment(ns, name, "yaml"));
-            self.deployment = Some(OpenDeployment { id: id.to_owned(), read, routes, yaml, ask: None, target: None, tab });
+            let yaml = (tab == "yaml").then(|| self.one_deployment(kind, ns, name, "yaml"));
+            self.deployment = Some(OpenDeployment { kind, id: id.to_owned(), read, routes, yaml, ask: None, target: None, tab });
         }
 
         /// The change the user confirmed, then the page read again.
         fn change_deployment(&mut self) {
             let Some(open) = &self.deployment else { return };
             let (Some(ask), Some((ns, name))) = (open.ask, open.id.split_once('/')) else { return };
-            let (id, ns, name) = (open.id.clone(), ns.to_owned(), name.to_owned());
+            let (kind, id, ns, name) = (open.kind, open.id.clone(), ns.to_owned(), name.to_owned());
             let (source, ctx) = (self.source(), self.context());
             let count = match ask {
                 Ask::Scale(n) => n.to_string(),
@@ -583,8 +595,8 @@ mod extension {
             };
             let mut args = vec!["--context", &ctx, "--namespace", &ns];
             match ask {
-                Ask::Redeploy => args.extend(["rollout", "restart", "deployment", &name]),
-                Ask::Scale(_) => args.extend(["scale", "deployment", &name, "--replicas", &count]),
+                Ask::Redeploy => args.extend(["rollout", "restart", kind, &name]),
+                Ask::Scale(_) => args.extend(["scale", kind, &name, "--replicas", &count]),
             }
             self.notice = Some(match (kubectl(&source, &args), ask) {
                 (Ok(_), Ask::Redeploy) => format!("Redeployed {name}: its pods are replaced one by one."),
@@ -592,29 +604,30 @@ mod extension {
                 (Err(e), _) => e,
             });
             // What was listed before the change is not true any more.
-            self.seen.retain(|(section, _), _| section != "deployments" && section != "pods" && section != OVERVIEW);
+            self.seen.retain(|(section, _), _| workload(section).is_none() && section != "pods" && section != OVERVIEW);
             self.pods_seen.remove(&ns);
             self.pods_of.clear();
-            self.open_deployment(&id);
+            self.open_deployment(kind, &id);
         }
 
-        /// The ticked deployments redeployed together, once confirmed.
+        /// The ticked deployments or statefulsets redeployed together, once confirmed.
         fn redeploy_checked(&mut self) {
+            let Some(kind) = workload(&self.section) else { return };
             let (source, ctx) = (self.source(), self.context());
             let ids = std::mem::take(&mut self.checked);
             self.ask_checked = false;
             let calls = ids
                 .iter()
                 .filter_map(|id| id.split_once('/'))
-                .map(|(ns, name)| ["--context", &ctx, "--namespace", ns, "rollout", "restart", "deployment", name].map(String::from).to_vec())
+                .map(|(ns, name)| ["--context", &ctx, "--namespace", ns, "rollout", "restart", kind, name].map(String::from).to_vec())
                 .collect();
             let answers = kubectl_all(&source, calls);
             let failed: Vec<String> = ids.iter().zip(&answers).filter_map(|(id, a)| a.as_ref().err().map(|e| format!("{id}: {e}"))).collect();
             self.notice = Some(match failed.len() {
-                0 => format!("Redeployed {} deployments: their pods are replaced one by one.", ids.len()),
+                0 => format!("Redeployed {} {kind}s: their pods are replaced one by one.", ids.len()),
                 n => format!("{n} of {} could not be redeployed. {}", ids.len(), failed.join(" · ")),
             });
-            self.seen.retain(|(section, _), _| section != "deployments" && section != "pods" && section != OVERVIEW);
+            self.seen.retain(|(section, _), _| workload(section).is_none() && section != "pods" && section != OVERVIEW);
             self.pods_seen.clear();
             self.pods_of.clear();
             self.load_section();
@@ -1033,8 +1046,10 @@ mod extension {
         fn deployment_view(&self, parts: &mut Vec<Node>) {
             let Some(open) = &self.deployment else { return };
             let name = open.id.split_once('/').map_or(open.id.as_str(), |(_, n)| n);
+            let stateful = open.kind == "statefulset";
+            let back = format!("\u{2190} {}", if stateful { "StatefulSets" } else { "Deployments" });
             let mut actions = vec![
-                Node::Button { id: "deployment-back".into(), label: "\u{2190} Deployments".into(), primary: false },
+                Node::Button { id: "deployment-back".into(), label: back, primary: false },
                 Node::Button { id: "redeploy".into(), label: "Redeploy".into(), primary: false },
             ];
             let d = match &open.read {
@@ -1063,6 +1078,7 @@ mod extension {
             parts.push(Node::row(actions));
             if let Some(ask) = open.ask {
                 let (question, button) = match ask {
+                    Ask::Redeploy if stateful => (format!("Redeploy {}? Its pods are replaced one at a time, the highest number first, each keeping its name and volume.", d.name), "Redeploy"),
                     Ask::Redeploy => (format!("Redeploy {}? Its pods are replaced one by one, so it keeps serving while they start.", d.name), "Redeploy"),
                     Ask::Scale(0) => (format!("Scale {} from {} to 0 pods? It stops serving until it is scaled up again.", d.name, d.replicas), "Scale to 0"),
                     Ask::Scale(n) => (format!("Scale {} from {} to {n} pods?", d.name, d.replicas), "Scale"),
@@ -1074,24 +1090,20 @@ mod extension {
             // The counts and how it rolls out, one row to read or copy from.
             let healthy = d.ready == d.replicas && d.available == d.replicas;
             let dash = |t: &str| if t.is_empty() { "\u{2014}".to_owned() } else { t.to_owned() };
+            let counts = [format!("{}/{}", d.ready, d.replicas), d.updated.to_string(), d.available.to_string(), d.strategy.clone()];
+            let (columns, rest): (&[&str], Vec<String>) = if stateful {
+                (&["Ready", "Up to date", "Available", "Strategy", "Partition", "Pod order", "Service", "Revision", "Age", "Namespace"], vec![dash(&d.partition), dash(&d.pod_policy), dash(&d.service)])
+            } else {
+                (&["Ready", "Up to date", "Available", "Strategy", "Max surge", "Max unavailable", "Revision", "Age", "Namespace"], vec![dash(&d.surge), dash(&d.unavailable)])
+            };
             let summary = Row {
                 id: "summary".into(),
-                cells: vec![
-                    format!("{}/{}", d.ready, d.replicas),
-                    d.updated.to_string(),
-                    d.available.to_string(),
-                    d.strategy.clone(),
-                    dash(&d.surge),
-                    dash(&d.unavailable),
-                    dash(&d.revision),
-                    pods::age(&d.created, now()),
-                    d.namespace.clone(),
-                ],
+                cells: counts.into_iter().chain(rest).chain([dash(&d.revision), pods::age(&d.created, now()), d.namespace.clone()]).collect(),
                 status: Some(if healthy { Status::Ok } else { Status::Warning }),
             };
             parts.push(Node::Table {
                 id: "summary".into(),
-                columns: ["Ready", "Up to date", "Available", "Strategy", "Max surge", "Max unavailable", "Revision", "Age", "Namespace"].map(String::from).to_vec(),
+                columns: columns.iter().map(|c| c.to_string()).collect(),
                 rows: vec![summary],
                 selected: None,
                 search: None,
@@ -1101,13 +1113,15 @@ mod extension {
             // The rest in tabs, the pods first: one part at a time, not one long page.
             let owned: Vec<Pod> = self.pods.iter().filter(|p| d.owns(p)).cloned().collect();
             let port_count: usize = open.routes.iter().map(|r| r.ports.len()).sum();
-            let tabs = [
+            let mut tabs = vec![
                 ("pods", format!("Pods ({})", owned.len())),
                 ("reached", format!("Reached at ({port_count})")),
                 ("containers", format!("Containers ({})", d.containers.len())),
-                ("conditions", "Conditions".to_owned()),
-                ("yaml", "YAML".to_owned()),
             ];
+            if stateful {
+                tabs.push(("storage", format!("Storage ({})", d.claims.len())));
+            }
+            tabs.extend([("conditions", "Conditions".to_owned()), ("yaml", "YAML".to_owned())]);
             parts.push(Node::Tabs { id: "detail-tabs".into(), tabs: tabs.iter().map(|(id, label)| Tab { id: id.to_string(), label: label.clone() }).collect(), selected: Some(open.tab.clone()), closable: false, add: None });
             // Details to read and copy: text wraps, a click copies a cell.
             let copy_table = |id: &str, columns: &[&str], rows: Vec<Row>| Node::Table { id: id.into(), columns: columns.iter().map(|c| c.to_string()).collect(), rows, selected: None, search: None, checked: None, copy: true };
@@ -1148,6 +1162,12 @@ mod extension {
                         parts.push(copy_table("ports", &["Container", "Name", "Port", "Protocol"], ports));
                     }
                 }
+                "storage" if d.claims.is_empty() => parts.push(hint("Its pods get no volume claims of their own.")),
+                "storage" => {
+                    parts.push(hint("Each pod gets its own claim from these, named claim-pod, kept when the pod is replaced."));
+                    let rows = d.claims.iter().map(|(name, size, class, modes)| Row { id: name.clone(), cells: vec![name.clone(), dash(size), dash(class), dash(modes)], status: None }).collect();
+                    parts.push(copy_table("claims", &["Claim", "Size", "Storage class", "Access"], rows));
+                }
                 "conditions" if d.conditions.is_empty() => parts.push(hint("The cluster reports no conditions yet.")),
                 "conditions" => parts.push(copy_table("conditions", &["Type", "Status", "Reason", "Message"], d.condition_rows())),
                 "yaml" => match &open.yaml {
@@ -1174,10 +1194,10 @@ mod extension {
                 }
                 Some(Ok(t)) if t.rows.is_empty() => parts.push(Node::Empty { title: format!("No {label}"), text: format!("There are none in {scope}.") }),
                 Some(Ok(t)) => {
-                    let deploys = self.section == "deployments";
+                    let deploys = workload(&self.section).is_some();
                     let hint = match self.section.as_str() {
                         "pods" => " · click a pod for its log",
-                        "deployments" => " · click one for its page, tick some to redeploy them together",
+                        "deployments" | "statefulsets" => " · click one for its page, tick some to redeploy them together",
                         _ => "",
                     };
                     parts.push(Node::row(vec![Node::text(label, TextStyle::Title), Node::text(format!("{} in {scope}{hint}", t.rows.len()), TextStyle::Muted)]));
@@ -1185,7 +1205,7 @@ mod extension {
                         let n = self.checked.len();
                         let names: Vec<&str> = self.checked.iter().map(|id| id.split_once('/').map_or(id.as_str(), |(_, n)| n)).collect();
                         if self.ask_checked {
-                            parts.push(Node::text(format!("Redeploy {n} deployments? Their pods are replaced one by one: {}.", names.join(", ")), TextStyle::Title));
+                            parts.push(Node::text(format!("Redeploy {n} {}? Their pods are replaced one by one: {}.", label.to_lowercase(), names.join(", ")), TextStyle::Title));
                             parts.push(Node::row(vec![Node::Button { id: "confirm-checked".into(), label: format!("Redeploy {n}"), primary: true }, Node::Button { id: "cancel-checked".into(), label: "Cancel".into(), primary: false }]));
                         } else {
                             parts.push(Node::row(vec![
@@ -1355,10 +1375,10 @@ mod extension {
                     }
                     "refresh" => {
                         s.load_namespaces();
-                        if let Some(id) = s.deployment.as_ref().map(|o| o.id.clone()) {
+                        if let Some((kind, id)) = s.deployment.as_ref().map(|o| (o.kind, o.id.clone())) {
                             s.pods_of.clear();
                             s.pods_seen.clear();
-                            s.open_deployment(&id);
+                            s.open_deployment(kind, &id);
                             return;
                         }
                         s.load_section();
@@ -1402,7 +1422,11 @@ mod extension {
                     "nav" | "overview" => s.open_section(&value),
                     "log-namespace" => s.show_all(value),
                     "resources" if s.section == "pods" => s.open_pod(&value, true),
-                    "resources" if s.section == "deployments" => s.open_deployment(&value),
+                    "resources" if workload(&s.section).is_some() => {
+                        if let Some(kind) = workload(&s.section) {
+                            s.open_deployment(kind, &value);
+                        }
+                    }
                     "deployment-pods" => s.open_pod(&value, true),
                     "deployment-back" => {
                         s.deployment = None;
@@ -1410,8 +1434,8 @@ mod extension {
                     }
                     // The YAML is read when its tab opens.
                     "detail-tabs" => {
-                        let yaml = match s.deployment.as_ref().and_then(|o| o.id.split_once('/')) {
-                            Some((ns, name)) if value == "yaml" => Some(s.one_deployment(ns, name, "yaml")),
+                        let yaml = match s.deployment.as_ref().and_then(|o| Some(o.kind).zip(o.id.split_once('/'))) {
+                            Some((kind, (ns, name))) if value == "yaml" => Some(s.one_deployment(kind, ns, name, "yaml")),
                             _ => None,
                         };
                         if let Some(o) = &mut s.deployment {
@@ -1442,7 +1466,7 @@ mod extension {
                         }
                     }
                     // A tick toggles one deployment; the heading's, all or none.
-                    "resources-check" if s.section == "deployments" => {
+                    "resources-check" if workload(&s.section).is_some() => {
                         let all: Vec<String> = s.listing.as_ref().and_then(|l| l.as_ref().ok()).map(|t| t.rows.iter().map(|r| r.id.clone()).collect()).unwrap_or_default();
                         if value.is_empty() {
                             s.checked = if s.checked.len() == all.len() { Vec::new() } else { all };
