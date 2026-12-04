@@ -856,7 +856,7 @@ mod extension {
             parts.push(match &tab.logs {
                 None => Node::text("Type a time to show the log from.", TextStyle::Muted),
                 Some(Ok(lines)) if lines.is_empty() && !tab.live => Node::Empty { title: "No log lines".into(), text: "Nothing was written in this time. Pick a longer time, or turn Live on to wait for new lines.".into() },
-                Some(Ok(lines)) => Node::Log { text: String::new(), lines: logs::shown(lines), follow: tab.live.then(|| "tick".into()) },
+                Some(Ok(lines)) => Node::Log { text: String::new(), lines: logs::shown(lines), columns: ["Timestamp", "Status", "Pod", "Message"].map(String::from).to_vec(), follow: tab.live.then(|| "tick".into()) },
                 Some(Err(e)) => Node::text(e.clone(), TextStyle::Error),
             });
         }
