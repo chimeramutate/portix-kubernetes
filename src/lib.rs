@@ -459,7 +459,9 @@ mod extension {
         fn main(&self, now: i64) -> Vec<Node> {
             let mut parts = Vec::new();
             if let Some(n) = &self.notice {
-                parts.push(Node::text(n.clone(), TextStyle::Muted));
+                // Done messages read quietly; anything else is why something failed.
+                let done = ["Saved ", "Removed ", "Logged in again"].iter().any(|d| n.starts_with(d));
+                parts.push(Node::text(n.clone(), if done { TextStyle::Muted } else { TextStyle::Error }));
             }
             if let Some(form) = &self.form {
                 parts.extend(self.form(form));
