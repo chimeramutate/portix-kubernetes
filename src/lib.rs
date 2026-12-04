@@ -174,6 +174,9 @@ mod extension {
         /// Sections listed lately, by (section, namespace): going back to one
         /// within [`FRESH`] seconds shows it again without asking the cluster.
         seen: HashMap<(String, String), Seen>,
+        /// Pods listed lately, by namespace, with when: a log tab switching
+        /// back to a namespace within [`FRESH`] seconds picks from these.
+        pods_seen: HashMap<String, (i64, Vec<Pod>)>,
     }
 
     /// How long a section listed stays good to show again; Refresh asks anyway.
@@ -363,6 +366,7 @@ mod extension {
             self.pods.clear();
             self.pods_of.clear();
             self.seen.clear();
+            self.pods_seen.clear();
             if self.namespaces.is_empty() {
                 self.load_namespaces();
             }
@@ -402,6 +406,7 @@ mod extension {
 
         fn load_pods(&mut self, namespace: &str) -> Result<(), String> {
             let pods = self.get("pods", namespace).and_then(|b| pods::parse_pods(&b))?;
+            self.pods_seen.insert(namespace.to_owned(), (now(), pods.clone()));
             self.pods = pods;
             self.pods_of = namespace.to_owned();
             Ok(())
@@ -513,8 +518,17 @@ mod extension {
 
         /// The pods a tab picks from are the ones of its namespace.
         fn pods_for(&mut self, ns: &str) {
-            if self.pods_of != ns {
-                let _ = self.load_pods(ns);
+            if self.pods_of == ns {
+                return;
+            }
+            match self.pods_seen.get(ns) {
+                Some((at, pods)) if now() - at < FRESH => {
+                    self.pods = pods.clone();
+                    self.pods_of = ns.to_owned();
+                }
+                _ => {
+                    let _ = self.load_pods(ns);
+                }
             }
         }
 
