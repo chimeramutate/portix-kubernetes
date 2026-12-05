@@ -169,11 +169,11 @@ pub fn merge(lines: &mut Vec<String>, new: &str) -> usize {
     extra
 }
 
-/// Most bytes of a line kept, for "Show all": a line longer ends in `…`.
-const LINE_BYTES: usize = 1024 * 1024;
+/// Most bytes of a line kept, for "Show more": a line longer ends in `…`.
+const LINE_BYTES: usize = 256 * 1024;
 /// Most bytes of all lines kept; past it, the oldest long lines are cut to
 /// [`SHORT_BYTES`], still more than [`CLIP`] characters.
-const TOTAL_BYTES: usize = 24 * 1024 * 1024;
+const TOTAL_BYTES: usize = 8 * 1024 * 1024;
 const SHORT_BYTES: usize = 16 * 1024;
 
 fn keep(line: &str) -> String {
@@ -221,24 +221,32 @@ pub fn open_id(n: usize) -> String {
 /// show is clipped, and Portix offers "Show more" on it. `whole` is the
 /// line sent whole in its place, by number.
 pub fn shown(lines: &[String], first: usize, whole: Option<usize>) -> Vec<LogLine> {
-    let mut shown: Vec<LogLine> = lines
-        .iter()
-        .enumerate()
-        .map(|(i, l)| {
-            let mut line = parts(l);
-            let n = first + i;
-            if let Some(clipped) = clip(&line.text) {
-                line.total = line.text.chars().count();
-                line.open = open_id(n);
-                if whole == Some(n) {
-                    line.expanded = true;
-                } else {
-                    line.text = clipped;
-                }
+    let mut shown: Vec<LogLine> = Vec::new();
+    // Each message: its first line, numbered, and the lines that go on from it.
+    let mut groups: Vec<(usize, LogLine, Vec<String>)> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        let line = parts(l);
+        match groups.last_mut() {
+            Some((_, head, more)) if head.source == line.source && goes_on(&line.text) => more.push(line.text),
+            _ => groups.push((first + i, line, Vec::new())),
+        }
+    }
+    for (n, mut line, more) in groups {
+        let first_line = clip(&line.text);
+        if first_line.is_some() || !more.is_empty() {
+            let whole_text = std::iter::once(line.text.as_str()).chain(more.iter().map(String::as_str)).collect::<Vec<_>>().join("\n");
+            line.total = whole_text.chars().count();
+            line.total_lines = if more.is_empty() { 0 } else { more.len() + 1 };
+            line.open = open_id(n);
+            if whole == Some(n) {
+                line.expanded = true;
+                line.text = cut(&whole_text, SENT_BYTES);
+            } else {
+                line.text = first_line.unwrap_or(line.text);
             }
-            line
-        })
-        .collect();
+        }
+        shown.push(line);
+    }
     // Portix draws a view of at most 4 MB: past the budget, the oldest lines go.
     // Counted as sent, escapes and all: a JSON log's quotes double in size.
     let size = |l: &LogLine| serde_json::to_string(l).map_or(0, |j| j.len() + 1);
@@ -253,6 +261,16 @@ pub fn shown(lines: &[String], first: usize, whole: Option<usize>) -> Vec<LogLin
     });
     shown
 }
+
+/// Whether a message's line goes on from the one before, as a stack trace
+/// or laid-out JSON does: indented, or starting as such lines do.
+fn goes_on(text: &str) -> bool {
+    text.starts_with([' ', '\t', '}', ']', ')'])
+        || ["at ", "Caused by", "...", "File \""].iter().any(|p| text.starts_with(p))
+}
+
+/// Most bytes of a message sent when it is opened.
+const SENT_BYTES: usize = 1024 * 1024;
 
 /// Most characters of a message shown; a longer one ends in `…`.
 pub const CLIP: usize = 2000;
@@ -511,4 +529,18 @@ mod tests {
         assert!(kept.starts_with("2026-12-04T10:00:00Z n0\n"), "a range starts at its start");
     }
 
+
+    #[test]
+    fn a_stack_trace_is_one_folded_message() {
+        let mut lines = vec!["[pod/web-1/web] 2026-12-04T10:00:01Z ERROR boom: java.lang.NullPointerException".to_string()];
+        lines.extend((0..1999).map(|i| format!("[pod/web-1/web] 2026-12-04T10:00:01Z     at com.foo.Bar.f{i}(Bar.java:{i})")));
+        lines.push("[pod/api-2/api] 2026-12-04T10:00:01Z   indented, but another pod's".into());
+        lines.push("[pod/web-1/web] 2026-12-04T10:00:02Z next message".into());
+        let folded = shown(&lines, 10, None);
+        assert_eq!(folded.len(), 3, "one row for the trace, then the others");
+        assert_eq!((folded[0].total_lines, folded[0].open.as_str(), folded[0].text.as_str()), (2000, "line:10", "boom: java.lang.NullPointerException"));
+        assert_eq!(folded[2].text, "next message");
+        let opened = shown(&lines, 10, Some(10));
+        assert!(opened[0].expanded && opened[0].text.lines().count() == 2000 && opened[0].text.ends_with("(Bar.java:1998)"));
+    }
 }
