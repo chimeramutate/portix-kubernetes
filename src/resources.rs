@@ -61,6 +61,7 @@ pub fn args(kind: &str, namespace: &str) -> Vec<String> {
     a.into_iter().map(str::to_owned).collect()
 }
 
+#[derive(Clone)]
 pub struct Table {
     pub columns: Vec<String>,
     pub rows: Vec<Row>,

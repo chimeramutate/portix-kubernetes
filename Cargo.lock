@@ -192,7 +192,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 [[package]]
 name = "portix-extension"
 version = "0.1.0"
-source = "git+https://github.com/chimeramutate/portix-extension?rev=ae40c93e47923e7aca0f9fedca9d52bf42ea8dae#ae40c93e47923e7aca0f9fedca9d52bf42ea8dae"
+source = "git+https://github.com/chimeramutate/portix-extension?rev=468510a26b375d93c70ae0d1f9590dd3860b30be#468510a26b375d93c70ae0d1f9590dd3860b30be"
 dependencies = [
  "serde",
  "serde_json",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "portix-kubernetes"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "portix-extension",
  "serde",

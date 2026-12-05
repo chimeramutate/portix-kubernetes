@@ -5,7 +5,7 @@ use portix_extension::ui::{Row, Status};
 use serde_json::Value;
 
 /// One pod as the table shows it.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pod {
     pub name: String,
     pub namespace: String,
@@ -17,6 +17,8 @@ pub struct Pod {
     pub node: String,
     /// Container names; logs are asked for the first.
     pub containers: Vec<String>,
+    /// Its labels, to know which deployment it belongs to.
+    pub labels: Vec<(String, String)>,
 }
 
 impl Pod {
@@ -71,6 +73,7 @@ pub fn parse_pods(body: &str) -> Result<Vec<Pod>, String> {
                 created: text(p, &["metadata", "creationTimestamp"]),
                 node: text(p, &["spec", "nodeName"]),
                 containers: p["spec"]["containers"].as_array().map(|cs| cs.iter().map(|c| text(c, &["name"])).collect()).unwrap_or_default(),
+                labels: p["metadata"]["labels"].as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_owned())).collect()).unwrap_or_default(),
             }
         })
         .collect();

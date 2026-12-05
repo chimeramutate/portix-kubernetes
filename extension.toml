@@ -1,9 +1,9 @@
 id = "kubernetes"
 name = "Kubernetes"
-version = "0.1.4"
+version = "0.1.5"
 schema_version = 1
 authors = ["Portix"]
-description = "Browse your clusters: nodes, workloads, network, config, storage, events, and pod logs. From your kubeconfig, kubeconfig files, the SSH servers you allow in their Portix profile, or a Rancher login. Read-only on your clusters: it runs only kubectl commands that read, plus the Rancher login."
+description = "Browse your clusters: nodes, workloads, network, config, storage, events, and pod logs. From your kubeconfig, kubeconfig files, the SSH servers you allow in their Portix profile, or a Rancher login. It reads your clusters, and changes only what you confirm: redeploying a deployment or statefulset, or changing its number of pods."
 repository = "https://github.com/chimeramutate/portix-kubernetes"
 
 [views.pods]
@@ -95,6 +95,27 @@ args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "--se
 kind = "process:exec"
 command = "kubectl"
 args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--since-time", "*", "--tail", "2000"]
+
+# Or each pod on its own, several at once: one slow pod does not hold up the rest.
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "*", "--all-containers", "--prefix", "--timestamps", "--tail", "2000"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "*", "--all-containers", "--prefix", "--timestamps", "--since|--since-time", "*", "--tail", "2000"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "*", "--all-containers", "--prefix", "--timestamps", "--tail", "2000"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "*", "--all-containers", "--prefix", "--timestamps", "--since|--since-time", "*", "--tail", "2000"]
 
 # Connecting: kubectl is there, and the cluster answers within 10 s.
 [[capabilities]]
@@ -189,6 +210,16 @@ kind = "ssh:exec"
 command = "kubectl"
 args = ["--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--since-time", "*", "--tail", "2000"]
 
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "*", "--all-containers", "--prefix", "--timestamps", "--tail", "2000"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "logs", "*", "--all-containers", "--prefix", "--timestamps", "--since|--since-time", "*", "--tail", "2000"]
+
 # Listing what the cluster browser shows: one kind at a time, in a
 # namespace or in all of them (`a|b|c` is exactly one of those words).
 # Secrets are listed by name, type and age only; their values are never read.
@@ -268,3 +299,51 @@ args = ["--context", "*", "--namespace", "*", "get", "secrets", "-o", "custom-co
 kind = "ssh:exec"
 command = "kubectl"
 args = ["--context", "*", "get", "secrets", "--all-namespaces", "-o", "custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,TYPE:.type,CREATED:.metadata.creationTimestamp", "--no-headers"]
+
+# One deployment's or statefulset's page: read as JSON or YAML; and the two changes it offers,
+# each confirmed by the user first: a redeploy and a new number of pods.
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "get", "deployment|statefulset", "*", "-o", "json|yaml"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "rollout", "restart", "deployment|statefulset", "*"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "scale", "deployment|statefulset", "*", "--replicas", "*"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "get", "deployment|statefulset", "*", "-o", "json|yaml"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "rollout", "restart", "deployment|statefulset", "*"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kubectl"
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "scale", "deployment|statefulset", "*", "--replicas", "*"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "get", "deployment|statefulset", "*", "-o", "json|yaml"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "rollout", "restart", "deployment|statefulset", "*"]
+
+[[capabilities]]
+kind = "ssh:exec"
+command = "kubectl"
+args = ["--context", "*", "--namespace", "*", "scale", "deployment|statefulset", "*", "--replicas", "*"]
