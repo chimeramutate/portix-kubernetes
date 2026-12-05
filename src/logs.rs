@@ -231,16 +231,27 @@ pub fn open_id(n: usize) -> String {
 }
 
 /// The lines as shown, the first numbered `first`: a message too long to
-/// show is clipped, and Portix offers "Show all" on it.
-pub fn shown(lines: &[String], first: usize) -> Vec<LogLine> {
+/// show is clipped, and Portix offers "Show all" on it. `whole` is the line
+/// shown whole in its place, by number, and whether its JSON is laid out.
+pub fn shown(lines: &[String], first: usize, whole: Option<(usize, bool)>) -> Vec<LogLine> {
     let mut shown: Vec<LogLine> = lines
         .iter()
         .enumerate()
         .map(|(i, l)| {
             let mut line = parts(l);
-            if let Some(clipped) = clip(&line.text) {
-                line.text = clipped;
-                line.open = open_id(first + i);
+            let n = first + i;
+            match whole {
+                Some((w, pretty)) if w == n && clip(&line.text).is_some() => {
+                    line.text = full_text(&line.text, pretty);
+                    line.open = open_id(n);
+                    line.expanded = true;
+                }
+                _ => {
+                    if let Some(clipped) = clip(&line.text) {
+                        line.text = clipped;
+                        line.open = open_id(n);
+                    }
+                }
             }
             line
         })
@@ -248,13 +259,15 @@ pub fn shown(lines: &[String], first: usize) -> Vec<LogLine> {
     // Portix draws a view of at most 4 MB: past the budget, the oldest lines go.
     // Counted as sent, escapes and all: a JSON log's quotes double in size.
     let size = |l: &LogLine| serde_json::to_string(l).map_or(0, |j| j.len() + 1);
+    // The line shown whole stays: the user asked for it.
     let mut total: usize = shown.iter().map(size).sum();
-    let mut drop = 0;
-    while total > BUDGET && drop < shown.len() {
-        total -= size(&shown[drop]);
-        drop += 1;
-    }
-    shown.drain(..drop);
+    shown.retain(|l| {
+        if total <= BUDGET || l.expanded {
+            return true;
+        }
+        total -= size(l);
+        false
+    });
     shown
 }
 
@@ -269,10 +282,11 @@ fn clip(text: &str) -> Option<String> {
 }
 
 /// What "Show all" shows of a message: as sent, or a JSON one laid out.
-/// Laid out it may grow past what Portix shows (4 MB); then as sent.
+/// Laid out past 1 MB, it is shown as sent: with the other lines it stays
+/// under what Portix shows (4 MB), escapes and all.
 pub fn full_text(text: &str, pretty: bool) -> String {
     let laid_out = pretty.then(|| serde_json::from_str::<serde_json::Value>(text).ok()).flatten().and_then(|v| serde_json::to_string_pretty(&v).ok());
-    laid_out.filter(|t| t.len() <= 2 * 1024 * 1024).unwrap_or_else(|| text.to_owned())
+    laid_out.filter(|t| t.len() <= 1024 * 1024).unwrap_or_else(|| text.to_owned())
 }
 
 /// Whether a message is JSON that "Format JSON" can lay out.
@@ -439,7 +453,7 @@ mod tests {
     fn all_pods_read_as_one_stream() {
         let text = "[pod/web-1/web] 2026-12-04T10:00:03Z c\n[pod/web-1/web] 2026-12-04T10:00:05Z e\n[pod/api-2/api] 2026-12-04T10:00:01Z a\n[pod/api-2/api] 2026-12-04T10:00:04Z d\n  at stack\n";
         let lines: Vec<String> = pick(&[text], None).lines().map(str::to_owned).collect();
-        let cols: Vec<(String, String, String)> = shown(&lines, 0).into_iter().map(|l| (l.time, l.source, l.text)).collect();
+        let cols: Vec<(String, String, String)> = shown(&lines, 0, None).into_iter().map(|l| (l.time, l.source, l.text)).collect();
         let t = |a: &str, b: &str, c: &str| (a.to_owned(), b.to_owned(), c.to_owned());
         assert_eq!(cols, [t("2026-12-04T10:00:01Z", "api-2/api", "a"), t("2026-12-04T10:00:03Z", "web-1/web", "c"), t("2026-12-04T10:00:04Z", "api-2/api", "d"), t("", "", "  at stack"), t("2026-12-04T10:00:05Z", "web-1/web", "e")]);
         assert_eq!(last_time(&lines), Some("2026-12-04T10:00:05Z"));
@@ -452,18 +466,25 @@ mod tests {
     #[test]
     fn long_lines_are_clipped_and_the_log_stays_under_portixs_limit() {
         let long = format!("2026-12-04T10:00:01Z {}", "é".repeat(CLIP + 10));
-        let one = shown(&[long], 7);
+        let one = shown(&[long], 7, None);
         assert_eq!(one[0].text.chars().count(), CLIP + 1);
         assert!(one[0].text.ends_with('…'));
         assert_eq!(one[0].open, "line:7", "numbered from the first line");
-        assert!(shown(&["2026-12-04T10:00:01Z short".into()], 0)[0].open.is_empty());
+        assert!(shown(&["2026-12-04T10:00:01Z short".into()], 0, None)[0].open.is_empty());
         let many: Vec<String> = (0..LINES).map(|i| format!("2026-12-04T10:00:01Z {i} {}", "x".repeat(CLIP))).collect();
-        let kept = shown(&many, 0);
+        let kept = shown(&many, 0, None);
         assert!(kept.len() < LINES && kept.last().unwrap().text.starts_with(&format!("{} ", LINES - 1)), "the newest lines are kept");
         let size: usize = kept.iter().map(|l| serde_json::to_string(l).unwrap().len() + 1).sum();
         assert!(size <= BUDGET);
+        // Shown whole in its place, among the others, and kept within the budget.
+        let mut huge = many.clone();
+        huge[0] = format!("2026-12-04T10:00:01Z {{\"a\":\"{}\"}}", "y".repeat(LINE_BYTES - 100));
+        let opened = shown(&huge, 5, Some((5, true)));
+        assert!(opened[0].expanded && opened[0].open == "line:5" && opened[0].text.contains("\n  \"a\": \"yyy"));
+        assert!(opened.len() > 1 && !opened[1].expanded, "the other lines are still there");
+        assert!(serde_json::to_string(&opened).unwrap().len() <= BUDGET + 4096);
         let quoted: Vec<String> = (0..LINES).map(|_| format!("2026-12-04T10:00:01Z {}", "\"".repeat(CLIP))).collect();
-        assert!(serde_json::to_string(&shown(&quoted, 0)).unwrap().len() < 4 * 1024 * 1024, "escaped quotes count too");
+        assert!(serde_json::to_string(&shown(&quoted, 0, None)).unwrap().len() < 4 * 1024 * 1024, "escaped quotes count too");
     }
 
     #[test]
@@ -474,7 +495,7 @@ mod tests {
             "2026-12-04T10:00:01.123456789Z GET /health 200".to_string(),
             "no time".to_string(),
         ];
-        let shown = shown(&lines, 0);
+        let shown = shown(&lines, 0, None);
         let cols = |l: &LogLine| (l.time.clone(), l.level.clone(), l.source.clone(), l.text.clone());
         let s = String::from;
         assert_eq!(cols(&shown[0]), (s("2026-12-01T10:23:48.813727169+07:00"), s("ERROR"), s("cardless-6vrg/app"), s("db down")));

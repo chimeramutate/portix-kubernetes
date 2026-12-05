@@ -275,7 +275,7 @@ mod extension {
         logs: Option<Result<Vec<String>, String>>,
         /// The number of the first line, for "Show all": it grows as lines go.
         first: usize,
-        /// The line shown whole, by number, and whether its JSON is laid out.
+        /// The line shown whole in its place, by number, and whether its JSON is laid out.
         full: Option<(usize, bool)>,
     }
 
@@ -1274,10 +1274,14 @@ mod extension {
             if tab.window != logs::BETWEEN {
                 controls.push(Node::Button { id: "live".into(), label: if tab.live { "Live: on".into() } else { "Live: off".into() }, primary: tab.live });
             }
-            parts.push(Node::row(controls));
+            // A JSON line shown whole can be laid out.
             if let Some((n, pretty)) = tab.full {
-                return self.full_view(tab, n, pretty, parts);
+                let line = n.checked_sub(tab.first).and_then(|ix| tab.logs.as_ref()?.as_ref().ok()?.get(ix));
+                if line.is_some_and(|l| logs::is_json(&logs::parts(l).text)) {
+                    controls.push(Node::Button { id: "full-json".into(), label: if pretty { "Show JSON as written".into() } else { "Format JSON".into() }, primary: false });
+                }
             }
+            parts.push(Node::row(controls));
             if tab.window == logs::FROM || tab.window == logs::BETWEEN {
                 let time = |name: &str, label: &str, was: &Option<String>| Field { name: name.into(), label: label.into(), placeholder: was.clone().unwrap_or_else(|| "2026-12-04 09:30".into()), secret: false, time: true };
                 let mut fields = vec![time("from", "From", &tab.from)];
@@ -1292,29 +1296,9 @@ mod extension {
             parts.push(match &tab.logs {
                 None => Node::text("Type a time to show the log from, in your own time.", TextStyle::Muted),
                 Some(Ok(lines)) if lines.is_empty() && !tab.live => Node::Empty { title: "No log lines".into(), text: "Nothing was written in this time. Pick a longer time, or turn Live on to wait for new lines.".into() },
-                Some(Ok(lines)) => Node::Log { text: String::new(), lines: logs::shown(lines, tab.first), columns: ["Timestamp", "Status", "Pod", "Message"].map(String::from).to_vec(), follow: tab.live.then(|| "tick".into()) },
+                Some(Ok(lines)) => Node::Log { text: String::new(), lines: logs::shown(lines, tab.first, tab.full), columns: ["Timestamp", "Status", "Pod", "Message"].map(String::from).to_vec(), follow: tab.live.then(|| "tick".into()) },
                 Some(Err(e)) => Node::text(e.clone(), TextStyle::Error),
             });
-        }
-
-        /// One line whole, as "Show all" asked: its time and pod, then the
-        /// message, with its JSON laid out when asked.
-        fn full_view(&self, tab: &LogTab, n: usize, pretty: bool, parts: &mut Vec<Node>) {
-            let line = n.checked_sub(tab.first).and_then(|ix| tab.logs.as_ref()?.as_ref().ok()?.get(ix));
-            let mut bar = vec![Node::Button { id: "full-back".into(), label: "← Back to log".into(), primary: false }];
-            let Some(line) = line else {
-                parts.push(Node::row(bar));
-                parts.push(Node::text("This line is no longer kept: a live log keeps the newest lines.", TextStyle::Muted));
-                return;
-            };
-            let l = logs::parts(line);
-            if logs::is_json(&l.text) {
-                bar.push(Node::Button { id: "full-json".into(), label: if pretty { "Show as written".into() } else { "Format JSON".into() }, primary: false });
-            }
-            parts.push(Node::row(bar));
-            let about: Vec<&str> = [l.time.as_str(), l.level.as_str(), l.source.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
-            parts.push(Node::text(format!("{} · {} characters", about.join(" · "), l.text.chars().count()), TextStyle::Muted));
-            parts.push(Node::Log { text: logs::full_text(&l.text, pretty), lines: Vec::new(), columns: Vec::new(), follow: None });
         }
 
         fn view(&self) -> Node {
@@ -1569,11 +1553,6 @@ mod extension {
                             (Err(e), _) | (_, Err(e)) => s.notice = Some(e),
                         }
                     }
-                    "full-back" => {
-                        if let Some(t) = s.tab_mut() {
-                            t.full = None;
-                        }
-                    }
                     "full-json" => {
                         if let Some(t) = s.tab_mut() {
                             t.full = t.full.map(|(n, pretty)| (n, !pretty));
@@ -1581,7 +1560,8 @@ mod extension {
                     }
                     open if open.starts_with("line:") => {
                         if let (Some(t), Ok(n)) = (s.tab_mut(), open["line:".len()..].parse()) {
-                            t.full = Some((n, false));
+                            // Show all, or Show less on the line already whole.
+                            t.full = if t.full.is_some_and(|f| f.0 == n) { None } else { Some((n, false)) };
                         }
                     }
                     "live" => {
