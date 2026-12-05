@@ -281,18 +281,29 @@ fn clip(text: &str) -> Option<String> {
     text.char_indices().nth(CLIP).map(|(end, _)| format!("{}…", &text[..end]))
 }
 
-/// What "Show all" shows of a message: as sent, or a JSON one laid out.
-/// Laid out past 1 MB, it is shown as sent: with the other lines it stays
-/// under what Portix shows (4 MB), escapes and all.
+/// Where JSON starts in a message, alone or after words like
+/// `request received: `, and the value it holds.
+fn json_in(text: &str) -> Option<(usize, serde_json::Value)> {
+    let at = text.find(['{', '['])?;
+    let v: serde_json::Value = serde_json::from_str(text[at..].trim_end()).ok()?;
+    v.is_object().then_some(()).or(v.is_array().then_some(())).map(|_| (at, v))
+}
+
+/// What "Show all" shows of a message: as sent, or with its JSON laid out
+/// under the words before it. Laid out past 1 MB, it is shown as sent: with
+/// the other lines it stays under what Portix shows (4 MB), escapes and all.
 pub fn full_text(text: &str, pretty: bool) -> String {
-    let laid_out = pretty.then(|| serde_json::from_str::<serde_json::Value>(text).ok()).flatten().and_then(|v| serde_json::to_string_pretty(&v).ok());
+    let laid_out = pretty.then(|| json_in(text)).flatten().and_then(|(at, v)| {
+        let head = text[..at].trim_end();
+        let body = serde_json::to_string_pretty(&v).ok()?;
+        Some(if head.is_empty() { body } else { format!("{head}\n{body}") })
+    });
     laid_out.filter(|t| t.len() <= 1024 * 1024).unwrap_or_else(|| text.to_owned())
 }
 
-/// Whether a message is JSON that "Format JSON" can lay out.
+/// Whether a message holds JSON that "Format JSON" can lay out.
 pub fn is_json(text: &str) -> bool {
-    let t = text.trim_start();
-    (t.starts_with('{') || t.starts_with('[')) && serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
+    json_in(text).is_some()
 }
 
 /// The text after an app's own time at its start, like
@@ -549,7 +560,8 @@ mod tests {
     #[test]
     fn a_whole_line_lays_out_its_json() {
         let json = r#"{"level":"info","user":{"id":7}}"#;
-        assert!(is_json(json) && !is_json("plain text") && !is_json("{broken"));
+        assert!(is_json(json) && !is_json("plain text") && !is_json("{broken") && !is_json("n=[1]x"));
+        assert_eq!(full_text(r#"request received: {"to":"x"}"#, true), "request received:\n{\n  \"to\": \"x\"\n}", "JSON after words");
         assert_eq!(full_text(json, false), json);
         assert!(full_text(json, true).contains("\n  \"user\": {\n    \"id\": 7"));
         assert_eq!(full_text("not json", true), "not json");

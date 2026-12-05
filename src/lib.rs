@@ -1560,8 +1560,8 @@ mod extension {
                     }
                     open if open.starts_with("line:") => {
                         if let (Some(t), Ok(n)) = (s.tab_mut(), open["line:".len()..].parse()) {
-                            // Show all, or Show less on the line already whole.
-                            t.full = if t.full.is_some_and(|f| f.0 == n) { None } else { Some((n, false)) };
+                            // Show all, its JSON laid out; or Show less on the line already whole.
+                            t.full = if t.full.is_some_and(|f| f.0 == n) { None } else { Some((n, true)) };
                         }
                     }
                     "live" => {
