@@ -9,12 +9,21 @@ pub const LINES: usize = 2000;
 pub const LINES_ARG: &str = "2000";
 
 /// The time choices, as the select shows them.
-pub const WINDOWS: [&str; 5] = ["Newest 2000 lines", "Last 5 minutes", "Last hour", "Last 24 hours", "From a time…"];
+pub const WINDOWS: [&str; 6] = ["Newest 2000 lines", "Last 5 minutes", "Last hour", "Last 24 hours", "From a time…", "Between two times…"];
 pub const FROM: &str = "From a time…";
+pub const BETWEEN: &str = "Between two times…";
+
+/// Bytes of log read forward from a range's start, per pod: under the 8 MB
+/// Portix keeps of a command's output, which keeps the end, not the start.
+pub const LIMIT_ARG: &str = "4000000";
 
 /// kubectl's arguments after `--timestamps` for a choice; `from` is the
-/// time typed for "From a time…", already checked.
+/// time typed for "From a time…" or a range's start, already checked. A
+/// range reads forward from its start; [`pick`] drops what is past its end.
 pub fn window_args(window: &str, from: Option<&str>) -> Vec<String> {
+    if let (BETWEEN, Some(t)) = (window, from) {
+        return vec!["--since-time".into(), t.into(), "--limit-bytes".into(), LIMIT_ARG.into()];
+    }
     let since = match window {
         "Last 5 minutes" => Some("5m"),
         "Last hour" => Some("1h"),
@@ -28,8 +37,18 @@ pub fn window_args(window: &str, from: Option<&str>) -> Vec<String> {
     }
 }
 
-/// `2026-12-04 09:30` (or with seconds, or a `T`) as RFC 3339 in UTC.
-pub fn parse_from(input: &str) -> Result<String, String> {
+/// A time Portix sent in RFC 3339 with the user's offset, as it is; or one
+/// typed `2026-12-04 09:30` (an older Portix sends it as typed), read as
+/// UTC: then `true`, so the user is told.
+pub fn parse_from(input: &str) -> Result<(String, bool), String> {
+    let t = input.trim();
+    if is_stamp(t) && utc_secs(t).is_some() && t.bytes().all(|b| b.is_ascii_digit() || b"-:T.+Z".contains(&b)) {
+        return Ok((t.to_owned(), false));
+    }
+    parse_utc(t).map(|t| (t, true))
+}
+
+fn parse_utc(input: &str) -> Result<String, String> {
     let t = input.trim().replace('T', " ");
     let (date, time) = t.split_once(' ').unwrap_or((&t, "00:00"));
     let d: Vec<&str> = date.split('-').collect();
@@ -39,7 +58,36 @@ pub fn parse_from(input: &str) -> Result<String, String> {
     }
     let num = |s: &str, len: usize, max: u32| s.len() == len && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u32>().is_ok_and(|n| n <= max);
     let ok = d.len() == 3 && h.len() == 3 && num(d[0], 4, 9999) && num(d[1], 2, 12) && num(d[2], 2, 31) && d[1] != "00" && d[2] != "00" && num(h[0], 2, 23) && num(h[1], 2, 59) && num(h[2], 2, 59);
-    if ok { Ok(format!("{date}T{}:{}:{}Z", h[0], h[1], h[2])) } else { Err("Type the time as 2026-12-04 09:30, in UTC.".into()) }
+    if ok { Ok(format!("{date}T{}:{}:{}Z", h[0], h[1], h[2])) } else { Err("Type the time as 2026-12-04 09:30.".into()) }
+}
+
+/// An RFC 3339 time as seconds since 1970, its fraction dropped: lines from
+/// clusters with other offsets compare with a range's end.
+pub fn utc_secs(t: &str) -> Option<i64> {
+    let b = t.as_bytes();
+    let n = |r: std::ops::Range<usize>| b.get(r.clone()).filter(|d| d.iter().all(u8::is_ascii_digit)).and_then(|_| t[r].parse::<i64>().ok());
+    if [(4, b'-'), (7, b'-'), (10, b'T'), (13, b':'), (16, b':')].iter().any(|(i, c)| b.get(*i) != Some(c)) {
+        return None;
+    }
+    let (y, mo, d, h, mi, s) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?);
+    let mut i = 19;
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    let offset = match b.get(i) {
+        Some(b'Z') if i + 1 == b.len() => 0,
+        Some(c @ (b'+' | b'-')) if i + 6 == b.len() && b[i + 3] == b':' => (n(i + 1..i + 3)? * 3600 + n(i + 4..i + 6)? * 60) * if *c == b'+' { 1 } else { -1 },
+        _ => return None,
+    };
+    // Days since 1970 from the civil date (Howard Hinnant's algorithm).
+    let y = if mo <= 2 { y - 1 } else { y };
+    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
+    let doy = (153 * (mo + if mo > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+    Some(days * 86400 + h * 3600 + mi * 60 + s - offset)
 }
 
 /// Matches every pod: a pod without this label is "not x", so kubectl
@@ -73,11 +121,12 @@ fn time_of(line: &str) -> Option<&str> {
     line.split_once(' ').map(|(t, _)| t).filter(|t| is_stamp(t))
 }
 
-/// The lines of kubectl's output in time order: several pods come one pod
-/// after another. A line without a time stays after the one before it.
 /// Several logs as one, in time order, only the newest [`LINES`]: more are
 /// never shown, so with many pods of long lines nothing more is copied.
-pub fn sorted_newest(texts: &[&str]) -> String {
+/// With a range's end (seconds since 1970), the lines up to it, the oldest
+/// [`LINES`]: a range is read forward from its start.
+/// A line without a time stays after the one before it.
+pub fn pick(texts: &[&str], until: Option<i64>) -> String {
     let mut lines: Vec<(&str, &str)> = Vec::new();
     for text in texts {
         let mut last = "";
@@ -89,23 +138,11 @@ pub fn sorted_newest(texts: &[&str]) -> String {
         }
     }
     lines.sort_by(|a, b| a.0.cmp(b.0));
-    let skip = lines.len().saturating_sub(LINES);
-    lines[skip..].iter().map(|(_, l)| format!("{l}\n")).collect()
-}
-
-pub fn sorted(text: &str) -> String {
-    let mut last = "";
-    let mut lines: Vec<(&str, &str)> = text
-        .lines()
-        .map(|l| {
-            if let Some(t) = time_of(l) {
-                last = t;
-            }
-            (last, l)
-        })
-        .collect();
-    lines.sort_by(|a, b| a.0.cmp(b.0));
-    lines.into_iter().map(|(_, l)| format!("{l}\n")).collect()
+    let Some(until) = until else {
+        let skip = lines.len().saturating_sub(LINES);
+        return lines[skip..].iter().map(|(_, l)| format!("{l}\n")).collect();
+    };
+    lines.iter().filter(|(t, _)| utc_secs(t).is_none_or(|s| s <= until)).take(LINES).map(|(_, l)| format!("{l}\n")).collect()
 }
 
 /// The newest line's time: where a live log asks from next.
@@ -115,8 +152,9 @@ pub fn last_time(lines: &[String]) -> Option<&str> {
 
 /// Adds what kubectl returned for `--since-time <last>`: that second comes
 /// again, so a line not newer than the last one is skipped when it is
-/// already there. Only the newest [`LINES`] are kept.
-pub fn merge(lines: &mut Vec<String>, new: &str) {
+/// already there. Only the newest [`LINES`] are kept; returns how many old
+/// ones went.
+pub fn merge(lines: &mut Vec<String>, new: &str) -> usize {
     let last = last_time(lines).map(str::to_owned);
     for line in new.lines() {
         let repeat = match (&last, time_of(line)) {
@@ -129,41 +167,82 @@ pub fn merge(lines: &mut Vec<String>, new: &str) {
     }
     let extra = lines.len().saturating_sub(LINES);
     lines.drain(..extra);
+    // Many huge lines: the oldest long ones are cut back first.
+    let mut total: usize = lines.iter().map(String::len).sum();
+    for l in lines.iter_mut() {
+        if total <= TOTAL_BYTES {
+            break;
+        }
+        if l.len() > SHORT_BYTES {
+            total -= l.len();
+            *l = cut(l, SHORT_BYTES);
+            total += l.len();
+        }
+    }
+    extra
 }
 
-/// Most bytes of a line kept: more than [`CLIP`] characters shown, and a few
-/// huge lines cannot fill the extension's memory.
-const LINE_BYTES: usize = 16 * 1024;
+/// Most bytes of a line kept, for "Show all": a line longer ends in `…`.
+const LINE_BYTES: usize = 1024 * 1024;
+/// Most bytes of all lines kept; past it, the oldest long lines are cut to
+/// [`SHORT_BYTES`], still more than [`CLIP`] characters.
+const TOTAL_BYTES: usize = 24 * 1024 * 1024;
+const SHORT_BYTES: usize = 16 * 1024;
 
 fn keep(line: &str) -> String {
-    let mut end = line.len().min(LINE_BYTES);
+    cut(line, LINE_BYTES)
+}
+
+fn cut(line: &str, most: usize) -> String {
+    if line.len() <= most {
+        return line.to_owned();
+    }
+    let mut end = most;
     while !line.is_char_boundary(end) {
         end -= 1;
     }
-    line[..end].to_owned()
+    format!("{}…", &line[..end])
 }
 
-/// The lines as shown: kubectl's time (Portix shows it in local time),
-/// the level, the pod and container for a namespace's log, and the
-/// message without the app's own time and level, which have their columns.
-pub fn shown(lines: &[String]) -> Vec<LogLine> {
+/// A line's columns: kubectl's time (Portix shows it in local time), the
+/// level, the pod and container for a namespace's log, and the message
+/// without the app's own time and level, which have their columns.
+pub fn parts(l: &str) -> LogLine {
+    let (prefix, rest) = split_prefix(l);
+    // `[pod/web-1/web]` reads as `web-1/web`.
+    let source = prefix.get(5..prefix.len().saturating_sub(1)).unwrap_or_default().to_owned();
+    let (time, text) = match time_of(l) {
+        Some(t) => (t.to_owned(), rest[t.len()..].strip_prefix(' ').unwrap_or(&rest[t.len()..])),
+        None => (String::new(), rest),
+    };
+    let text = skip_stamp(text);
+    let (found, text) = match leading_level(text) {
+        Some((found, after)) => (Some(found), after),
+        None => (level(text), text),
+    };
+    let (level, status) = found.map_or((String::new(), None), |(word, s)| (word.to_owned(), Some(s)));
+    LogLine { time, level, source, text: text.to_owned(), status, ..LogLine::default() }
+}
+
+/// The event id of "Show all" on a line, numbered from the tab's first: a
+/// live log drops old lines, so a number already sent still finds its line.
+pub fn open_id(n: usize) -> String {
+    format!("line:{n}")
+}
+
+/// The lines as shown, the first numbered `first`: a message too long to
+/// show is clipped, and Portix offers "Show all" on it.
+pub fn shown(lines: &[String], first: usize) -> Vec<LogLine> {
     let mut shown: Vec<LogLine> = lines
         .iter()
-        .map(|l| {
-            let (prefix, rest) = split_prefix(l);
-            // `[pod/web-1/web]` reads as `web-1/web`.
-            let source = prefix.get(5..prefix.len().saturating_sub(1)).unwrap_or_default().to_owned();
-            let (time, text) = match time_of(l) {
-                Some(t) => (t.to_owned(), rest[t.len()..].strip_prefix(' ').unwrap_or(&rest[t.len()..])),
-                None => (String::new(), rest),
-            };
-            let text = skip_stamp(text);
-            let (found, text) = match leading_level(text) {
-                Some((found, after)) => (Some(found), after),
-                None => (level(text), text),
-            };
-            let (level, status) = found.map_or((String::new(), None), |(word, s)| (word.to_owned(), Some(s)));
-            LogLine { time, level, source, text: clip(text), status }
+        .enumerate()
+        .map(|(i, l)| {
+            let mut line = parts(l);
+            if let Some(clipped) = clip(&line.text) {
+                line.text = clipped;
+                line.open = open_id(first + i);
+            }
+            line
         })
         .collect();
     // Portix draws a view of at most 4 MB: past the budget, the oldest lines go.
@@ -185,11 +264,21 @@ pub const CLIP: usize = 2000;
 /// Bytes of log lines sent to Portix at most, under its 4 MB for a view.
 const BUDGET: usize = 3 * 1024 * 1024;
 
-fn clip(text: &str) -> String {
-    match text.char_indices().nth(CLIP) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text.to_owned(),
-    }
+fn clip(text: &str) -> Option<String> {
+    text.char_indices().nth(CLIP).map(|(end, _)| format!("{}…", &text[..end]))
+}
+
+/// What "Show all" shows of a message: as sent, or a JSON one laid out.
+/// Laid out it may grow past what Portix shows (4 MB); then as sent.
+pub fn full_text(text: &str, pretty: bool) -> String {
+    let laid_out = pretty.then(|| serde_json::from_str::<serde_json::Value>(text).ok()).flatten().and_then(|v| serde_json::to_string_pretty(&v).ok());
+    laid_out.filter(|t| t.len() <= 2 * 1024 * 1024).unwrap_or_else(|| text.to_owned())
+}
+
+/// Whether a message is JSON that "Format JSON" can lay out.
+pub fn is_json(text: &str) -> bool {
+    let t = text.trim_start();
+    (t.starts_with('{') || t.starts_with('[')) && serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
 }
 
 /// The text after an app's own time at its start, like
@@ -293,16 +382,22 @@ mod tests {
         let mut lines = Vec::new();
         merge(&mut lines, &format!("2026-12-04T10:00:01.000000001Z {}\n", "é".repeat(LINE_BYTES)));
         assert_eq!(lines.len(), 1);
-        assert!(lines[0].len() <= LINE_BYTES && lines[0].starts_with("2026-12-04T10:00:01"));
+        assert!(lines[0].len() <= LINE_BYTES + 3 && lines[0].starts_with("2026-12-04T10:00:01") && lines[0].ends_with('…'));
+        // Many huge lines: the oldest are cut back, the total stays bounded.
+        let mut many = Vec::new();
+        let huge = format!("2026-12-04T10:00:01Z {}\n", "x".repeat(LINE_BYTES - 100));
+        merge(&mut many, &huge.repeat(40));
+        assert!(many.iter().map(String::len).sum::<usize>() <= TOTAL_BYTES);
+        assert!(many[0].len() <= SHORT_BYTES + 3 && many[39].len() > SHORT_BYTES, "the newest stay whole");
     }
 
     #[test]
     fn many_logs_keep_the_newest_lines_in_time_order() {
         let a = "2026-12-04T10:00:01Z a1\n2026-12-04T10:00:03Z a3\n";
         let b = "2026-12-04T10:00:02Z b2\n  more of b2\n";
-        assert_eq!(sorted_newest(&[a, b]), "2026-12-04T10:00:01Z a1\n2026-12-04T10:00:02Z b2\n  more of b2\n2026-12-04T10:00:03Z a3\n");
+        assert_eq!(pick(&[a, b], None), "2026-12-04T10:00:01Z a1\n2026-12-04T10:00:02Z b2\n  more of b2\n2026-12-04T10:00:03Z a3\n");
         let many: String = (0..LINES + 50).map(|i| format!("2026-12-04T10:{:02}:{:02}Z n{i}\n", i / 60 % 60, i % 60)).collect();
-        let kept = sorted_newest(&[&many]);
+        let kept = pick(&[&many], None);
         assert_eq!(kept.lines().count(), LINES);
         assert!(kept.ends_with(&format!("n{}\n", LINES + 49)), "the newest stay");
     }
@@ -313,14 +408,17 @@ mod tests {
         assert_eq!(window_args("Last hour", None), ["--since", "1h", "--tail", "2000"]);
         assert_eq!(window_args(FROM, Some("2026-12-04T09:30:00Z")), ["--since-time", "2026-12-04T09:30:00Z", "--tail", "2000"]);
         assert_eq!(window_args(FROM, None), ["--tail", "2000"], "no time typed yet");
+        assert_eq!(window_args(BETWEEN, Some("2026-12-04T09:30:00+07:00")), ["--since-time", "2026-12-04T09:30:00+07:00", "--limit-bytes", LIMIT_ARG]);
     }
 
     #[test]
     fn typed_times_become_rfc3339() {
-        assert_eq!(parse_from(" 2026-12-04 09:30 ").unwrap(), "2026-12-04T09:30:00Z");
-        assert_eq!(parse_from("2026-12-04T09:30:15").unwrap(), "2026-12-04T09:30:15Z");
-        assert_eq!(parse_from("2026-12-04").unwrap(), "2026-12-04T00:00:00Z");
-        for bad in ["", "yesterday", "2026-13-01 10:00", "2026-12-04 25:00", "2026-12-04 9:30", "2026-12-04 09:30;id"] {
+        let utc = |t: &str| (t.to_owned(), true);
+        assert_eq!(parse_from(" 2026-12-04 09:30 ").unwrap(), utc("2026-12-04T09:30:00Z"));
+        assert_eq!(parse_from("2026-12-04T09:30:15").unwrap(), utc("2026-12-04T09:30:15Z"));
+        assert_eq!(parse_from("2026-12-04").unwrap(), utc("2026-12-04T00:00:00Z"));
+        assert_eq!(parse_from("2026-12-04T09:30:00+07:00").unwrap(), ("2026-12-04T09:30:00+07:00".to_owned(), false), "from Portix, in the user's time");
+        for bad in ["", "yesterday", "2026-13-01 10:00", "2026-12-04 25:00", "2026-12-04 9:30", "2026-12-04 09:30;id", "2026-12-04T09:30:00+07:00;id"] {
             assert!(parse_from(bad).is_err(), "{bad:?}");
         }
     }
@@ -340,8 +438,8 @@ mod tests {
     #[test]
     fn all_pods_read_as_one_stream() {
         let text = "[pod/web-1/web] 2026-12-04T10:00:03Z c\n[pod/web-1/web] 2026-12-04T10:00:05Z e\n[pod/api-2/api] 2026-12-04T10:00:01Z a\n[pod/api-2/api] 2026-12-04T10:00:04Z d\n  at stack\n";
-        let lines: Vec<String> = sorted(text).lines().map(str::to_owned).collect();
-        let cols: Vec<(String, String, String)> = shown(&lines).into_iter().map(|l| (l.time, l.source, l.text)).collect();
+        let lines: Vec<String> = pick(&[text], None).lines().map(str::to_owned).collect();
+        let cols: Vec<(String, String, String)> = shown(&lines, 0).into_iter().map(|l| (l.time, l.source, l.text)).collect();
         let t = |a: &str, b: &str, c: &str| (a.to_owned(), b.to_owned(), c.to_owned());
         assert_eq!(cols, [t("2026-12-04T10:00:01Z", "api-2/api", "a"), t("2026-12-04T10:00:03Z", "web-1/web", "c"), t("2026-12-04T10:00:04Z", "api-2/api", "d"), t("", "", "  at stack"), t("2026-12-04T10:00:05Z", "web-1/web", "e")]);
         assert_eq!(last_time(&lines), Some("2026-12-04T10:00:05Z"));
@@ -354,16 +452,18 @@ mod tests {
     #[test]
     fn long_lines_are_clipped_and_the_log_stays_under_portixs_limit() {
         let long = format!("2026-12-04T10:00:01Z {}", "é".repeat(CLIP + 10));
-        let one = shown(&[long]);
+        let one = shown(&[long], 7);
         assert_eq!(one[0].text.chars().count(), CLIP + 1);
         assert!(one[0].text.ends_with('…'));
+        assert_eq!(one[0].open, "line:7", "numbered from the first line");
+        assert!(shown(&["2026-12-04T10:00:01Z short".into()], 0)[0].open.is_empty());
         let many: Vec<String> = (0..LINES).map(|i| format!("2026-12-04T10:00:01Z {i} {}", "x".repeat(CLIP))).collect();
-        let kept = shown(&many);
+        let kept = shown(&many, 0);
         assert!(kept.len() < LINES && kept.last().unwrap().text.starts_with(&format!("{} ", LINES - 1)), "the newest lines are kept");
         let size: usize = kept.iter().map(|l| serde_json::to_string(l).unwrap().len() + 1).sum();
         assert!(size <= BUDGET);
         let quoted: Vec<String> = (0..LINES).map(|_| format!("2026-12-04T10:00:01Z {}", "\"".repeat(CLIP))).collect();
-        assert!(serde_json::to_string(&shown(&quoted)).unwrap().len() < 4 * 1024 * 1024, "escaped quotes count too");
+        assert!(serde_json::to_string(&shown(&quoted, 0)).unwrap().len() < 4 * 1024 * 1024, "escaped quotes count too");
     }
 
     #[test]
@@ -374,7 +474,7 @@ mod tests {
             "2026-12-04T10:00:01.123456789Z GET /health 200".to_string(),
             "no time".to_string(),
         ];
-        let shown = shown(&lines);
+        let shown = shown(&lines, 0);
         let cols = |l: &LogLine| (l.time.clone(), l.level.clone(), l.source.clone(), l.text.clone());
         let s = String::from;
         assert_eq!(cols(&shown[0]), (s("2026-12-01T10:23:48.813727169+07:00"), s("ERROR"), s("cardless-6vrg/app"), s("db down")));
@@ -401,5 +501,36 @@ mod tests {
         ] {
             assert_eq!(level(line).map(|l| l.0), want, "{line}");
         }
+    }
+
+    #[test]
+    fn times_with_any_offset_compare_as_one_clock() {
+        assert_eq!(utc_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(utc_secs("2026-12-04T10:00:00Z"), utc_secs("2026-12-04T17:00:00.123456789+07:00"));
+        assert_eq!(utc_secs("2000-03-01T00:00:00Z"), Some(951_868_800), "past a leap day");
+        for bad in ["2026-12-04T10:00:00", "2026-12-04 10:00:00Z", "2026-12-04T10:00:00+0700", "x"] {
+            assert_eq!(utc_secs(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_range_keeps_its_oldest_lines_up_to_its_end() {
+        let a = "2026-12-04T10:00:01Z a1\n2026-12-04T17:00:03+07:00 a3\n  more of a3\n2026-12-04T10:00:09Z late\n";
+        let b = "2026-12-04T10:00:02Z b2\n";
+        let until = utc_secs("2026-12-04T17:00:05+07:00");
+        assert_eq!(pick(&[a, b], until), "2026-12-04T10:00:01Z a1\n2026-12-04T10:00:02Z b2\n2026-12-04T17:00:03+07:00 a3\n  more of a3\n");
+        let many: String = (0..LINES + 50).map(|i| format!("2026-12-04T10:{:02}:{:02}Z n{i}\n", i / 60 % 60, i % 60)).collect();
+        let kept = pick(&[&many], utc_secs("2026-12-05T00:00:00Z"));
+        assert_eq!(kept.lines().count(), LINES);
+        assert!(kept.starts_with("2026-12-04T10:00:00Z n0\n"), "a range starts at its start");
+    }
+
+    #[test]
+    fn a_whole_line_lays_out_its_json() {
+        let json = r#"{"level":"info","user":{"id":7}}"#;
+        assert!(is_json(json) && !is_json("plain text") && !is_json("{broken"));
+        assert_eq!(full_text(json, false), json);
+        assert!(full_text(json, true).contains("\n  \"user\": {\n    \"id\": 7"));
+        assert_eq!(full_text("not json", true), "not json");
     }
 }

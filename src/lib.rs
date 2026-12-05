@@ -267,16 +267,21 @@ mod extension {
         containers: Vec<String>,
         /// One of `logs::WINDOWS`.
         window: String,
-        /// The time typed for "From a time…", as RFC 3339.
+        /// The start typed for "From a time…" or a range, and a range's end, as RFC 3339.
         from: Option<String>,
+        to: Option<String>,
         live: bool,
         /// The log lines, with their timestamps, or why there are none.
         logs: Option<Result<Vec<String>, String>>,
+        /// The number of the first line, for "Show all": it grows as lines go.
+        first: usize,
+        /// The line shown whole, by number, and whether its JSON is laid out.
+        full: Option<(usize, bool)>,
     }
 
     impl LogTab {
         fn new(id: u32, namespace: String) -> LogTab {
-            LogTab { id, namespace, pod: None, container: None, containers: Vec::new(), window: logs::WINDOWS[0].into(), from: None, live: false, logs: None }
+            LogTab { id, namespace, pod: None, container: None, containers: Vec::new(), window: logs::WINDOWS[0].into(), from: None, to: None, live: false, logs: None, first: 0, full: None }
         }
 
         fn label(&self) -> String {
@@ -731,7 +736,8 @@ mod extension {
         }
 
         /// kubectl logs for a tab, with `window`, in time order.
-        fn logs_since(&self, tab: &LogTab, window: &[String]) -> Result<String, String> {
+        /// With a range's end, `until`, the oldest lines up to it.
+        fn logs_since(&self, tab: &LogTab, window: &[String], until: Option<i64>) -> Result<String, String> {
             let (source, ctx) = (self.source(), self.context());
             // Every pod: each on its own, all at once, when the pods are known.
             if tab.pod.is_none() && self.pods_of == tab.namespace {
@@ -752,7 +758,7 @@ mod extension {
                     let answers = kubectl_all(&source, chunk.to_vec());
                     error = error.or_else(|| answers.iter().find_map(|a| a.as_ref().err()).cloned());
                     let texts: Vec<&str> = std::iter::once(kept.as_str()).chain(answers.iter().filter_map(|a| a.as_ref().ok()).map(String::as_str)).collect();
-                    kept = logs::sorted_newest(&texts);
+                    kept = logs::pick(&texts, until);
                 }
                 return match error {
                     Some(e) if kept.trim().is_empty() => Err(e),
@@ -768,24 +774,29 @@ mod extension {
                 None => args.extend(logs::ALL_PODS_ARGS),
             }
             args.extend(window.iter().map(String::as_str));
-            kubectl(&source, &args).map(|t| if logs::no_pods(&t) { String::new() } else { logs::sorted(&t) })
+            kubectl(&source, &args).map(|t| if logs::no_pods(&t) { String::new() } else { logs::pick(&[&t], until) })
         }
 
         /// The tab's log again, from the time chosen.
         fn load_logs(&mut self) {
             let Some(tab) = self.tab() else { return };
-            let loaded = if tab.window == logs::FROM && tab.from.is_none() {
+            let range = tab.window == logs::BETWEEN;
+            let loaded = if (tab.window == logs::FROM || range) && tab.from.is_none() {
                 None
             } else {
                 let window = logs::window_args(&tab.window, tab.from.as_deref());
-                Some(self.logs_since(tab, &window).map(|text| {
+                let until = tab.to.as_deref().filter(|_| range).and_then(logs::utc_secs);
+                Some(self.logs_since(tab, &window, until).map(|text| {
                     let mut lines = Vec::new();
                     logs::merge(&mut lines, &text);
                     lines
                 }))
             };
             if let Some(t) = self.tab_mut() {
+                // The new lines get new numbers: a "Show all" sent for an old one finds nothing.
+                t.first += t.logs.as_ref().and_then(|l| l.as_ref().ok()).map_or(0, Vec::len);
                 t.logs = loaded;
+                t.full = None;
             }
         }
 
@@ -797,12 +808,12 @@ mod extension {
                 Some(t) => vec!["--since-time".into(), t.into(), "--tail".into(), logs::LINES_ARG.into()],
                 None => vec!["--since".into(), "5s".into(), "--tail".into(), logs::LINES_ARG.into()],
             };
-            let got = self.logs_since(tab, &window);
+            let got = self.logs_since(tab, &window, None);
             let Some(t) = self.tab_mut() else { return };
             match got {
                 Ok(text) => {
                     if let Some(Ok(lines)) = &mut t.logs {
-                        logs::merge(lines, &text);
+                        t.first += logs::merge(lines, &text);
                     }
                 }
                 // The pod went away or the cluster stopped answering: stop following and say why.
@@ -928,7 +939,7 @@ mod extension {
             let why = steps.iter().find(|s| s.state == StepState::Failed).map(|s| s.detail.clone()).unwrap_or_default();
             if self.saved_profile().is_some_and(|p| p.kind == Kind::Rancher) && sources::expired(&why) {
                 parts.push(Node::Empty { title: "The Rancher login has expired".into(), text: "Type the password again to get a new token.".into() });
-                parts.push(Node::Form { id: "relogin".into(), fields: vec![Field { name: "password".into(), label: "Password".into(), placeholder: String::new(), secret: true }], submit: "Log in again".into() });
+                parts.push(Node::Form { id: "relogin".into(), fields: vec![Field { name: "password".into(), label: "Password".into(), placeholder: String::new(), secret: true, time: false }], submit: "Log in again".into() });
             }
             let mut buttons = vec![Node::Button { id: "retry".into(), label: "Try again".into(), primary: true }, Node::Button { id: "back".into(), label: "Back to servers".into(), primary: false }];
             if self.saved_profile().is_some() {
@@ -958,7 +969,7 @@ mod extension {
 
         /// The new-connection form: a kubeconfig file or a Rancher login.
         fn form(&self, form: &NewForm) -> Vec<Node> {
-            let name = Field { name: "name".into(), label: "Name".into(), placeholder: "prod".into(), secret: false };
+            let name = Field { name: "name".into(), label: "Name".into(), placeholder: "prod".into(), secret: false, time: false };
             let mut parts = vec![
                 Node::text("New connection", TextStyle::Title),
                 Node::text("For a server, use its SSH profile instead: it is listed with the others once you allow Kubernetes in the profile.", TextStyle::Muted),
@@ -979,9 +990,9 @@ mod extension {
                         id: "new-rancher".into(),
                         fields: vec![
                             name,
-                            Field { name: "url".into(), label: "Rancher address".into(), placeholder: "https://rancher.example.com".into(), secret: false },
-                            Field { name: "user".into(), label: "Username".into(), placeholder: String::new(), secret: false },
-                            Field { name: "password".into(), label: "Password".into(), placeholder: String::new(), secret: true },
+                            Field { name: "url".into(), label: "Rancher address".into(), placeholder: "https://rancher.example.com".into(), secret: false, time: false },
+                            Field { name: "user".into(), label: "Username".into(), placeholder: String::new(), secret: false, time: false },
+                            Field { name: "password".into(), label: "Password".into(), placeholder: String::new(), secret: true, time: false },
                         ],
                         submit: "Save".into(),
                     });
@@ -997,7 +1008,7 @@ mod extension {
             self.notice(&mut parts);
             if self.expired() {
                 parts.push(Node::Empty { title: "The Rancher login has expired".into(), text: "Type the password again to get a new token.".into() });
-                parts.push(Node::Form { id: "relogin".into(), fields: vec![Field { name: "password".into(), label: "Password".into(), placeholder: String::new(), secret: true }], submit: "Log in again".into() });
+                parts.push(Node::Form { id: "relogin".into(), fields: vec![Field { name: "password".into(), label: "Password".into(), placeholder: String::new(), secret: true, time: false }], submit: "Log in again".into() });
             }
             match self.section.as_str() {
                 OVERVIEW => self.overview_view(&mut parts),
@@ -1259,21 +1270,51 @@ mod extension {
                 controls.push(Node::Select { id: "container".into(), label: "Container".into(), options: tab.containers.clone(), selected: tab.container.clone() });
             }
             controls.push(Node::Select { id: "window".into(), label: "Show".into(), options: logs::WINDOWS.iter().map(|w| w.to_string()).collect(), selected: Some(tab.window.clone()) });
-            controls.push(Node::Button { id: "live".into(), label: if tab.live { "Live: on".into() } else { "Live: off".into() }, primary: tab.live });
+            // A range has an end: there is nothing new to follow.
+            if tab.window != logs::BETWEEN {
+                controls.push(Node::Button { id: "live".into(), label: if tab.live { "Live: on".into() } else { "Live: off".into() }, primary: tab.live });
+            }
             parts.push(Node::row(controls));
-            if tab.window == logs::FROM {
-                parts.push(Node::Form {
-                    id: "from".into(),
-                    fields: vec![Field { name: "time".into(), label: "From (UTC)".into(), placeholder: tab.from.clone().unwrap_or_else(|| "2026-12-04 09:30".into()), secret: false }],
-                    submit: "Show".into(),
-                });
+            if let Some((n, pretty)) = tab.full {
+                return self.full_view(tab, n, pretty, parts);
+            }
+            if tab.window == logs::FROM || tab.window == logs::BETWEEN {
+                let time = |name: &str, label: &str, was: &Option<String>| Field { name: name.into(), label: label.into(), placeholder: was.clone().unwrap_or_else(|| "2026-12-04 09:30".into()), secret: false, time: true };
+                let mut fields = vec![time("from", "From", &tab.from)];
+                if tab.window == logs::BETWEEN {
+                    fields.push(time("to", "To", &tab.to));
+                }
+                parts.push(Node::Form { id: "from".into(), fields, submit: "Show".into() });
+            }
+            if tab.window == logs::BETWEEN && tab.logs.as_ref().is_some_and(|l| l.as_ref().is_ok_and(|l| l.len() >= logs::LINES)) {
+                parts.push(Node::text(format!("Showing the first {} lines from the start. Pick a later start to see more.", logs::LINES), TextStyle::Muted));
             }
             parts.push(match &tab.logs {
-                None => Node::text("Type a time to show the log from.", TextStyle::Muted),
+                None => Node::text("Type a time to show the log from, in your own time.", TextStyle::Muted),
                 Some(Ok(lines)) if lines.is_empty() && !tab.live => Node::Empty { title: "No log lines".into(), text: "Nothing was written in this time. Pick a longer time, or turn Live on to wait for new lines.".into() },
-                Some(Ok(lines)) => Node::Log { text: String::new(), lines: logs::shown(lines), columns: ["Timestamp", "Status", "Pod", "Message"].map(String::from).to_vec(), follow: tab.live.then(|| "tick".into()) },
+                Some(Ok(lines)) => Node::Log { text: String::new(), lines: logs::shown(lines, tab.first), columns: ["Timestamp", "Status", "Pod", "Message"].map(String::from).to_vec(), follow: tab.live.then(|| "tick".into()) },
                 Some(Err(e)) => Node::text(e.clone(), TextStyle::Error),
             });
+        }
+
+        /// One line whole, as "Show all" asked: its time and pod, then the
+        /// message, with its JSON laid out when asked.
+        fn full_view(&self, tab: &LogTab, n: usize, pretty: bool, parts: &mut Vec<Node>) {
+            let line = n.checked_sub(tab.first).and_then(|ix| tab.logs.as_ref()?.as_ref().ok()?.get(ix));
+            let mut bar = vec![Node::Button { id: "full-back".into(), label: "← Back to log".into(), primary: false }];
+            let Some(line) = line else {
+                parts.push(Node::row(bar));
+                parts.push(Node::text("This line is no longer kept: a live log keeps the newest lines.", TextStyle::Muted));
+                return;
+            };
+            let l = logs::parts(line);
+            if logs::is_json(&l.text) {
+                bar.push(Node::Button { id: "full-json".into(), label: if pretty { "Show as written".into() } else { "Format JSON".into() }, primary: false });
+            }
+            parts.push(Node::row(bar));
+            let about: Vec<&str> = [l.time.as_str(), l.level.as_str(), l.source.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
+            parts.push(Node::text(format!("{} · {} characters", about.join(" · "), l.text.chars().count()), TextStyle::Muted));
+            parts.push(Node::Log { text: logs::full_text(&l.text, pretty), lines: Vec::new(), columns: Vec::new(), follow: None });
         }
 
         fn view(&self) -> Node {
@@ -1504,19 +1545,45 @@ mod extension {
                     }
                     "window" => {
                         if let Some(t) = s.tab_mut() {
+                            t.live &= value != logs::BETWEEN;
                             t.window = value;
                         }
                         s.load_logs();
                     }
-                    "from" => match logs::parse_from(&field(&value, "time")) {
-                        Ok(time) => {
-                            if let Some(t) = s.tab_mut() {
-                                t.from = Some(time);
+                    "from" => {
+                        let range = s.tab().is_some_and(|t| t.window == logs::BETWEEN);
+                        let from = logs::parse_from(&field(&value, "from"));
+                        let to = if range { logs::parse_from(&field(&value, "to")).map(Some) } else { Ok(None) };
+                        match (from, to) {
+                            (Ok((from, _)), Ok(Some((to, _)))) if logs::utc_secs(&to) <= logs::utc_secs(&from) => s.notice = Some("The end must be after the start.".into()),
+                            (Ok((from, utc)), Ok(to)) => {
+                                if utc || to.as_ref().is_some_and(|t| t.1) {
+                                    s.notice = Some("Read as UTC: this Portix sends the time as typed. Update Portix to type your own time.".into());
+                                }
+                                if let Some(t) = s.tab_mut() {
+                                    t.from = Some(from);
+                                    t.to = to.map(|t| t.0);
+                                }
+                                s.load_logs();
                             }
-                            s.load_logs();
+                            (Err(e), _) | (_, Err(e)) => s.notice = Some(e),
                         }
-                        Err(e) => s.notice = Some(e),
-                    },
+                    }
+                    "full-back" => {
+                        if let Some(t) = s.tab_mut() {
+                            t.full = None;
+                        }
+                    }
+                    "full-json" => {
+                        if let Some(t) = s.tab_mut() {
+                            t.full = t.full.map(|(n, pretty)| (n, !pretty));
+                        }
+                    }
+                    open if open.starts_with("line:") => {
+                        if let (Some(t), Ok(n)) = (s.tab_mut(), open["line:".len()..].parse()) {
+                            t.full = Some((n, false));
+                        }
+                    }
                     "live" => {
                         if let Some(t) = s.tab_mut() {
                             t.live = !t.live;
