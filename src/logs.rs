@@ -8,57 +8,41 @@ use portix_extension::ui::{LogLine, Status};
 pub const LINES: usize = 2000;
 pub const LINES_ARG: &str = "2000";
 
-/// The time choices, as the select shows them.
-pub const WINDOWS: [&str; 6] = ["Newest 2000 lines", "Last 5 minutes", "Last hour", "Last 24 hours", "From a time…", "Between two times…"];
-pub const FROM: &str = "From a time…";
-pub const BETWEEN: &str = "Between two times…";
+/// The quick ranges, as the time range shows them.
+pub const WINDOWS: [&str; 6] = ["Newest 2000 lines", "Last 15 minutes", "Last 1 hour", "Last 4 hours", "Last 24 hours", "Last 7 days"];
+/// The window while an absolute start and end are in use.
+pub const ABSOLUTE: &str = "absolute";
 
 /// Bytes of log read forward from a range's start, per pod: under the 8 MB
 /// Portix keeps of a command's output, which keeps the end, not the start.
 pub const LIMIT_ARG: &str = "4000000";
 
-/// kubectl's arguments after `--timestamps` for a choice; `from` is the
-/// time typed for "From a time…" or a range's start, already checked. A
-/// range reads forward from its start; [`pick`] drops what is past its end.
+/// kubectl's arguments after `--timestamps` for a window; `from` is an
+/// absolute range's start, already checked. A range reads forward from its
+/// start; [`pick`] drops what is past its end.
 pub fn window_args(window: &str, from: Option<&str>) -> Vec<String> {
-    if let (BETWEEN, Some(t)) = (window, from) {
+    if let (ABSOLUTE, Some(t)) = (window, from) {
         return vec!["--since-time".into(), t.into(), "--limit-bytes".into(), LIMIT_ARG.into()];
     }
     let since = match window {
-        "Last 5 minutes" => Some("5m"),
-        "Last hour" => Some("1h"),
+        "Last 15 minutes" => Some("15m"),
+        "Last 1 hour" => Some("1h"),
+        "Last 4 hours" => Some("4h"),
         "Last 24 hours" => Some("24h"),
+        "Last 7 days" => Some("168h"),
         _ => None,
     };
-    match (since, window == FROM, from) {
-        (Some(s), ..) => vec!["--since".into(), s.into(), "--tail".into(), LINES_ARG.into()],
-        (None, true, Some(t)) => vec!["--since-time".into(), t.into(), "--tail".into(), LINES_ARG.into()],
-        _ => vec!["--tail".into(), LINES_ARG.into()],
+    match since {
+        Some(s) => vec!["--since".into(), s.into(), "--tail".into(), LINES_ARG.into()],
+        None => vec!["--tail".into(), LINES_ARG.into()],
     }
 }
 
-/// A time Portix sent in RFC 3339 with the user's offset, as it is; or one
-/// typed `2026-12-04 09:30` (an older Portix sends it as typed), read as
-/// UTC: then `true`, so the user is told.
-pub fn parse_from(input: &str) -> Result<(String, bool), String> {
+/// A time Portix sent in RFC 3339 with the user's offset, checked before
+/// it goes to kubectl.
+pub fn checked_time(input: &str) -> Option<String> {
     let t = input.trim();
-    if is_stamp(t) && utc_secs(t).is_some() && t.bytes().all(|b| b.is_ascii_digit() || b"-:T.+Z".contains(&b)) {
-        return Ok((t.to_owned(), false));
-    }
-    parse_utc(t).map(|t| (t, true))
-}
-
-fn parse_utc(input: &str) -> Result<String, String> {
-    let t = input.trim().replace('T', " ");
-    let (date, time) = t.split_once(' ').unwrap_or((&t, "00:00"));
-    let d: Vec<&str> = date.split('-').collect();
-    let mut h: Vec<&str> = time.trim_end_matches('Z').split(':').collect();
-    if h.len() == 2 {
-        h.push("00");
-    }
-    let num = |s: &str, len: usize, max: u32| s.len() == len && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u32>().is_ok_and(|n| n <= max);
-    let ok = d.len() == 3 && h.len() == 3 && num(d[0], 4, 9999) && num(d[1], 2, 12) && num(d[2], 2, 31) && d[1] != "00" && d[2] != "00" && num(h[0], 2, 23) && num(h[1], 2, 59) && num(h[2], 2, 59);
-    if ok { Ok(format!("{date}T{}:{}:{}Z", h[0], h[1], h[2])) } else { Err("Type the time as 2026-12-04 09:30.".into()) }
+    (is_stamp(t) && utc_secs(t).is_some() && t.bytes().all(|b| b.is_ascii_digit() || b"-:T.+Z".contains(&b))).then(|| t.to_owned())
 }
 
 /// An RFC 3339 time as seconds since 1970, its fraction dropped: lines from
@@ -70,6 +54,9 @@ pub fn utc_secs(t: &str) -> Option<i64> {
         return None;
     }
     let (y, mo, d, h, mi, s) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
+        return None;
+    }
     let mut i = 19;
     if b.get(i) == Some(&b'.') {
         i += 1;
@@ -231,26 +218,22 @@ pub fn open_id(n: usize) -> String {
 }
 
 /// The lines as shown, the first numbered `first`: a message too long to
-/// show is clipped, and Portix offers "Show all" on it. `whole` is the line
-/// shown whole in its place, by number, and whether its JSON is laid out.
-pub fn shown(lines: &[String], first: usize, whole: Option<(usize, bool)>) -> Vec<LogLine> {
+/// show is clipped, and Portix offers "Show more" on it. `whole` is the
+/// line sent whole in its place, by number.
+pub fn shown(lines: &[String], first: usize, whole: Option<usize>) -> Vec<LogLine> {
     let mut shown: Vec<LogLine> = lines
         .iter()
         .enumerate()
         .map(|(i, l)| {
             let mut line = parts(l);
             let n = first + i;
-            match whole {
-                Some((w, pretty)) if w == n && clip(&line.text).is_some() => {
-                    line.text = full_text(&line.text, pretty);
-                    line.open = open_id(n);
+            if let Some(clipped) = clip(&line.text) {
+                line.total = line.text.chars().count();
+                line.open = open_id(n);
+                if whole == Some(n) {
                     line.expanded = true;
-                }
-                _ => {
-                    if let Some(clipped) = clip(&line.text) {
-                        line.text = clipped;
-                        line.open = open_id(n);
-                    }
+                } else {
+                    line.text = clipped;
                 }
             }
             line
@@ -278,32 +261,7 @@ pub const CLIP: usize = 2000;
 const BUDGET: usize = 3 * 1024 * 1024;
 
 fn clip(text: &str) -> Option<String> {
-    text.char_indices().nth(CLIP).map(|(end, _)| format!("{}…", &text[..end]))
-}
-
-/// Where JSON starts in a message, alone or after words like
-/// `request received: `, and the value it holds.
-fn json_in(text: &str) -> Option<(usize, serde_json::Value)> {
-    let at = text.find(['{', '['])?;
-    let v: serde_json::Value = serde_json::from_str(text[at..].trim_end()).ok()?;
-    v.is_object().then_some(()).or(v.is_array().then_some(())).map(|_| (at, v))
-}
-
-/// What "Show all" shows of a message: as sent, or with its JSON laid out
-/// under the words before it. Laid out past 1 MB, it is shown as sent: with
-/// the other lines it stays under what Portix shows (4 MB), escapes and all.
-pub fn full_text(text: &str, pretty: bool) -> String {
-    let laid_out = pretty.then(|| json_in(text)).flatten().and_then(|(at, v)| {
-        let head = text[..at].trim_end();
-        let body = serde_json::to_string_pretty(&v).ok()?;
-        Some(if head.is_empty() { body } else { format!("{head}\n{body}") })
-    });
-    laid_out.filter(|t| t.len() <= 1024 * 1024).unwrap_or_else(|| text.to_owned())
-}
-
-/// Whether a message holds JSON that "Format JSON" can lay out.
-pub fn is_json(text: &str) -> bool {
-    json_in(text).is_some()
+    text.char_indices().nth(CLIP).map(|(end, _)| text[..end].to_owned())
 }
 
 /// The text after an app's own time at its start, like
@@ -430,21 +388,18 @@ mod tests {
     #[test]
     fn each_choice_asks_kubectl_for_its_lines() {
         assert_eq!(window_args("Newest 2000 lines", None), ["--tail", "2000"]);
-        assert_eq!(window_args("Last hour", None), ["--since", "1h", "--tail", "2000"]);
-        assert_eq!(window_args(FROM, Some("2026-12-04T09:30:00Z")), ["--since-time", "2026-12-04T09:30:00Z", "--tail", "2000"]);
-        assert_eq!(window_args(FROM, None), ["--tail", "2000"], "no time typed yet");
-        assert_eq!(window_args(BETWEEN, Some("2026-12-04T09:30:00+07:00")), ["--since-time", "2026-12-04T09:30:00+07:00", "--limit-bytes", LIMIT_ARG]);
+        assert_eq!(window_args("Last 1 hour", None), ["--since", "1h", "--tail", "2000"]);
+        assert_eq!(window_args("Last 7 days", None), ["--since", "168h", "--tail", "2000"]);
+        assert_eq!(window_args(ABSOLUTE, None), ["--tail", "2000"], "no range picked yet");
+        assert_eq!(window_args(ABSOLUTE, Some("2026-12-04T09:30:00+07:00")), ["--since-time", "2026-12-04T09:30:00+07:00", "--limit-bytes", LIMIT_ARG]);
     }
 
     #[test]
-    fn typed_times_become_rfc3339() {
-        let utc = |t: &str| (t.to_owned(), true);
-        assert_eq!(parse_from(" 2026-12-04 09:30 ").unwrap(), utc("2026-12-04T09:30:00Z"));
-        assert_eq!(parse_from("2026-12-04T09:30:15").unwrap(), utc("2026-12-04T09:30:15Z"));
-        assert_eq!(parse_from("2026-12-04").unwrap(), utc("2026-12-04T00:00:00Z"));
-        assert_eq!(parse_from("2026-12-04T09:30:00+07:00").unwrap(), ("2026-12-04T09:30:00+07:00".to_owned(), false), "from Portix, in the user's time");
-        for bad in ["", "yesterday", "2026-13-01 10:00", "2026-12-04 25:00", "2026-12-04 9:30", "2026-12-04 09:30;id", "2026-12-04T09:30:00+07:00;id"] {
-            assert!(parse_from(bad).is_err(), "{bad:?}");
+    fn only_rfc3339_times_go_to_kubectl() {
+        assert_eq!(checked_time(" 2026-12-04T09:30:00+07:00 ").as_deref(), Some("2026-12-04T09:30:00+07:00"));
+        assert_eq!(checked_time("2026-12-04T09:30:00Z").as_deref(), Some("2026-12-04T09:30:00Z"));
+        for bad in ["", "yesterday", "2026-12-04 09:30", "2026-13-01T10:00:00Z", "2026-12-04T09:30:00+07:00;id"] {
+            assert_eq!(checked_time(bad), None, "{bad:?}");
         }
     }
 
@@ -478,9 +433,8 @@ mod tests {
     fn long_lines_are_clipped_and_the_log_stays_under_portixs_limit() {
         let long = format!("2026-12-04T10:00:01Z {}", "é".repeat(CLIP + 10));
         let one = shown(&[long], 7, None);
-        assert_eq!(one[0].text.chars().count(), CLIP + 1);
-        assert!(one[0].text.ends_with('…'));
-        assert_eq!(one[0].open, "line:7", "numbered from the first line");
+        assert_eq!(one[0].text.chars().count(), CLIP);
+        assert_eq!((one[0].total, one[0].open.as_str(), one[0].expanded), (CLIP + 10, "line:7", false), "numbered from the first line");
         assert!(shown(&["2026-12-04T10:00:01Z short".into()], 0, None)[0].open.is_empty());
         let many: Vec<String> = (0..LINES).map(|i| format!("2026-12-04T10:00:01Z {i} {}", "x".repeat(CLIP))).collect();
         let kept = shown(&many, 0, None);
@@ -490,8 +444,8 @@ mod tests {
         // Shown whole in its place, among the others, and kept within the budget.
         let mut huge = many.clone();
         huge[0] = format!("2026-12-04T10:00:01Z {{\"a\":\"{}\"}}", "y".repeat(LINE_BYTES - 100));
-        let opened = shown(&huge, 5, Some((5, true)));
-        assert!(opened[0].expanded && opened[0].open == "line:5" && opened[0].text.contains("\n  \"a\": \"yyy"));
+        let opened = shown(&huge, 5, Some(5));
+        assert!(opened[0].expanded && opened[0].open == "line:5" && opened[0].text.len() > LINE_BYTES / 2);
         assert!(opened.len() > 1 && !opened[1].expanded, "the other lines are still there");
         assert!(serde_json::to_string(&opened).unwrap().len() <= BUDGET + 4096);
         let quoted: Vec<String> = (0..LINES).map(|_| format!("2026-12-04T10:00:01Z {}", "\"".repeat(CLIP))).collect();
@@ -557,13 +511,4 @@ mod tests {
         assert!(kept.starts_with("2026-12-04T10:00:00Z n0\n"), "a range starts at its start");
     }
 
-    #[test]
-    fn a_whole_line_lays_out_its_json() {
-        let json = r#"{"level":"info","user":{"id":7}}"#;
-        assert!(is_json(json) && !is_json("plain text") && !is_json("{broken") && !is_json("n=[1]x"));
-        assert_eq!(full_text(r#"request received: {"to":"x"}"#, true), "request received:\n{\n  \"to\": \"x\"\n}", "JSON after words");
-        assert_eq!(full_text(json, false), json);
-        assert!(full_text(json, true).contains("\n  \"user\": {\n    \"id\": 7"));
-        assert_eq!(full_text("not json", true), "not json");
-    }
 }
