@@ -1,7 +1,9 @@
 id = "kubernetes"
 name = "Kubernetes"
-version = "0.1.5"
+version = "0.1.6"
 schema_version = 1
+# Its log view uses the time range and folded lines of Portix 0.1.2.
+min_portix = "0.1.2"
 authors = ["Portix"]
 description = "Browse your clusters: nodes, workloads, network, config, storage, events, and pod logs. From your kubeconfig, kubeconfig files, the SSH servers you allow in their Portix profile, or a Rancher login. It reads your clusters, and changes only what you confirm: redeploying a deployment or statefulset, or changing its number of pods."
 repository = "https://github.com/chimeramutate/portix-kubernetes"
@@ -39,7 +41,7 @@ args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
-args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since-time", "*", "--tail", "2000"]
+args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since-time", "*", "--tail|--limit-bytes", "2000|4000000"]
 
 [[capabilities]]
 kind = "process:exec"
@@ -62,7 +64,7 @@ args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "*", 
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
-args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since-time", "*", "--tail", "2000"]
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since-time", "*", "--tail|--limit-bytes", "2000|4000000"]
 
 # Every pod of a namespace at once: the selector matches any pod (none
 # has the label portix-any=x), and each line names its pod and container.
@@ -79,7 +81,7 @@ args = ["--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
-args = ["--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--since-time", "*", "--tail", "2000"]
+args = ["--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--since-time", "*", "--tail|--limit-bytes", "2000|4000000"]
 
 [[capabilities]]
 kind = "process:exec"
@@ -94,7 +96,7 @@ args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "--se
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
-args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--since-time", "*", "--tail", "2000"]
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--since-time", "*", "--tail|--limit-bytes", "2000|4000000"]
 
 # Or each pod on its own, several at once: one slow pod does not hold up the rest.
 [[capabilities]]
@@ -105,7 +107,7 @@ args = ["--context", "*", "--namespace", "*", "logs", "*", "--all-containers", "
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
-args = ["--context", "*", "--namespace", "*", "logs", "*", "--all-containers", "--prefix", "--timestamps", "--since|--since-time", "*", "--tail", "2000"]
+args = ["--context", "*", "--namespace", "*", "logs", "*", "--all-containers", "--prefix", "--timestamps", "--since|--since-time", "*", "--tail|--limit-bytes", "2000|4000000"]
 
 [[capabilities]]
 kind = "process:exec"
@@ -115,7 +117,7 @@ args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "*", 
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
-args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "*", "--all-containers", "--prefix", "--timestamps", "--since|--since-time", "*", "--tail", "2000"]
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "*", "--all-containers", "--prefix", "--timestamps", "--since|--since-time", "*", "--tail|--limit-bytes", "2000|4000000"]
 
 # Connecting: kubectl is there, and the cluster answers within 10 s.
 [[capabilities]]
@@ -193,7 +195,7 @@ args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "
 [[capabilities]]
 kind = "ssh:exec"
 command = "kubectl"
-args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since-time", "*", "--tail", "2000"]
+args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since-time", "*", "--tail|--limit-bytes", "2000|4000000"]
 
 [[capabilities]]
 kind = "ssh:exec"
@@ -208,7 +210,7 @@ args = ["--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!
 [[capabilities]]
 kind = "ssh:exec"
 command = "kubectl"
-args = ["--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--since-time", "*", "--tail", "2000"]
+args = ["--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!=x", "--all-containers", "--prefix", "--ignore-errors", "--timestamps", "--since-time", "*", "--tail|--limit-bytes", "2000|4000000"]
 
 [[capabilities]]
 kind = "ssh:exec"
@@ -218,7 +220,7 @@ args = ["--context", "*", "--namespace", "*", "logs", "*", "--all-containers", "
 [[capabilities]]
 kind = "ssh:exec"
 command = "kubectl"
-args = ["--context", "*", "--namespace", "*", "logs", "*", "--all-containers", "--prefix", "--timestamps", "--since|--since-time", "*", "--tail", "2000"]
+args = ["--context", "*", "--namespace", "*", "logs", "*", "--all-containers", "--prefix", "--timestamps", "--since|--since-time", "*", "--tail|--limit-bytes", "2000|4000000"]
 
 # Listing what the cluster browser shows: one kind at a time, in a
 # namespace or in all of them (`a|b|c` is exactly one of those words).

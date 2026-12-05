@@ -54,7 +54,7 @@ The `logs` commands also come with `--since *` or `--since-time *` before `--tai
 
 ## Install
 
-From Portix: **Extensions → Store → Kubernetes → Install**.
+From Portix: **Extensions → Store → Kubernetes → Install**. Version 0.1.6 and later need Portix 0.1.2 or later.
 
 From source:
 
@@ -69,7 +69,7 @@ Then use **Extensions → Install dev extension…** in Portix and choose this f
 ## Publish a version
 
 ```sh
-portix-extension package . --url https://github.com/chimeramutate/portix-kubernetes/releases/download/v0.1.5/kubernetes-0.1.5.tar.gz
+portix-extension package . --url https://github.com/chimeramutate/portix-kubernetes/releases/download/v0.1.6/kubernetes-0.1.6.tar.gz
 ```
 
-Upload the `.tar.gz` to the GitHub release `v0.1.5`, then put the printed entry in [`portix-extensions`](https://github.com/chimeramutate/portix-extensions).
+Upload the `.tar.gz` to the GitHub release `v0.1.6`, then put the printed entry in [`portix-extensions`](https://github.com/chimeramutate/portix-extensions).
