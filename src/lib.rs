@@ -157,10 +157,33 @@ mod extension {
 
     /// The contexts of one source, its current one first.
     fn contexts_of(source: &Source) -> Result<Vec<Context>, String> {
-        let current = kubectl(source, &["config", "current-context"]).unwrap_or_default().trim().to_owned();
-        let mut names: Vec<String> = kubectl(source, &["config", "get-contexts", "-o", "name"])?.lines().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect();
+        let current = kubectl(source, &["config", "current-context"]);
+        let names = kubectl(source, &["config", "get-contexts", "-o", "name"]);
+        contexts_from(source, current, names)
+    }
+
+    /// A kubeconfig's contexts from kubectl's answers, its current one first.
+    fn contexts_from(source: &Source, current: Result<String, String>, names: Result<String, String>) -> Result<Vec<Context>, String> {
+        let current = current.unwrap_or_default().trim().to_owned();
+        let mut names: Vec<String> = names?.lines().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect();
         names.sort_by_key(|n| *n != current);
         Ok(names.into_iter().map(|name| Context { name, source: source.clone() }).collect())
+    }
+
+    /// kubectl runs, each with its own kubeconfig, all at once; the answers in order.
+    fn kubectl_each(calls: Vec<(Source, Vec<String>)>) -> Vec<Result<String, String>> {
+        if let Some((Source::Server(id), _)) = calls.first() {
+            let id = id.clone();
+            return kubectl_all(&Source::Server(id), calls.into_iter().map(|c| c.1).collect());
+        }
+        let calls = calls
+            .into_iter()
+            .map(|(source, args)| match source {
+                Source::File(f) => ["--kubeconfig".to_owned(), f].into_iter().chain(args).collect(),
+                _ => args,
+            })
+            .collect();
+        kubectl_all(&Source::Default, calls)
     }
 
     fn saved() -> Vec<Profile> {
@@ -281,7 +304,7 @@ mod extension {
 
     impl LogTab {
         fn new(id: u32, namespace: String) -> LogTab {
-            LogTab { id, namespace, pod: None, container: None, containers: Vec::new(), window: logs::WINDOWS[0].into(), from: None, to: None, live: false, logs: None, first: 0, full: None }
+            LogTab { id, namespace, pod: None, container: None, containers: Vec::new(), window: logs::WINDOWS[1].into(), from: None, to: None, live: false, logs: None, first: 0, full: None }
         }
 
         fn label(&self) -> String {
@@ -389,7 +412,15 @@ mod extension {
                 return fail(self, done);
             }
 
-            let client = kubectl(&client, &["version", "--client", "-o", "json"]).map(|j| sources::version_of(&j, "clientVersion").map_or("Found".to_owned(), |v| format!("kubectl {v}")));
+            // kubectl's version and every kubeconfig's contexts, asked all at once.
+            let strs = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+            let mut calls = vec![(client, strs(&["version", "--client", "-o", "json"]))];
+            for source in &sources {
+                calls.push((source.clone(), strs(&["config", "current-context"])));
+                calls.push((source.clone(), strs(&["config", "get-contexts", "-o", "name"])));
+            }
+            let mut answers = kubectl_each(calls).into_iter();
+            let client = answers.next().unwrap_or_else(|| Err("kubectl gave no answer.".into())).map(|j| sources::version_of(&j, "clientVersion").map_or("Found".to_owned(), |v| format!("kubectl {v}")));
             let ok = client.is_ok();
             done.push(step("kubectl", client.map_err(|e| format!("kubectl did not run: {e}"))));
             if !ok {
@@ -399,7 +430,8 @@ mod extension {
             let mut contexts = Vec::new();
             let mut error = None;
             for source in &sources {
-                match contexts_of(source) {
+                let (current, names) = (answers.next().unwrap_or(Ok(String::new())), answers.next().unwrap_or_else(|| Err("kubectl gave no answer.".into())));
+                match contexts_from(source, current, names) {
                     Ok(c) => contexts.extend(c),
                     Err(e) => error = Some(e),
                 }
@@ -477,12 +509,30 @@ mod extension {
             kubectl(&source, &args.iter().map(String::as_str).collect::<Vec<_>>())
         }
 
+        /// Several lists at once, by (kind, namespace); the answers in order.
+        fn get_all(&self, wanted: &[(&str, &str)]) -> Vec<Result<String, String>> {
+            let (source, ctx) = (self.source(), self.context());
+            let calls = wanted
+                .iter()
+                .map(|(kind, ns)| {
+                    let mut a = vec!["--context".to_owned(), ctx.clone()];
+                    a.extend(resources::args(kind, ns));
+                    a
+                })
+                .collect();
+            kubectl_all(&source, calls)
+        }
+
         fn load_pods(&mut self, namespace: &str) -> Result<(), String> {
             let pods = self.get("pods", namespace).and_then(|b| pods::parse_pods(&b))?;
+            self.keep_pods(namespace, pods);
+            Ok(())
+        }
+
+        fn keep_pods(&mut self, namespace: &str, pods: Vec<Pod>) {
             self.pods_seen.insert(namespace.to_owned(), (now(), pods.clone()));
             self.pods = pods;
             self.pods_of = namespace.to_owned();
-            Ok(())
         }
 
         /// The open section: as listed a moment ago, or from the cluster.
@@ -523,9 +573,16 @@ mod extension {
             let all = ns == ALL;
             match self.section.clone().as_str() {
                 OVERVIEW => {
-                    let nodes = self.get("nodes", &ns).and_then(|b| resources::table("nodes", &b, now, false));
-                    let pods = self.load_pods(&ns).map(|_| resources::pod_table(&self.pods, now, false));
-                    let events = self.get("events", &ns).and_then(|b| resources::table("events", &b, now, all));
+                    // Nodes, pods and events, asked all at once.
+                    let mut got = self.get_all(&[("nodes", &ns), ("pods", &ns), ("events", &ns)]).into_iter();
+                    let mut next = || got.next().unwrap_or_else(|| Err("kubectl gave no answer.".into()));
+                    let (nodes, pods, events) = (next(), next(), next());
+                    let nodes = nodes.and_then(|b| resources::table("nodes", &b, now, false));
+                    let pods = pods.and_then(|b| pods::parse_pods(&b)).map(|p| {
+                        self.keep_pods(&ns, p);
+                        resources::pod_table(&self.pods, now, false)
+                    });
+                    let events = events.and_then(|b| resources::table("events", &b, now, all));
                     let card = |id: &str, title: &str, t: &Result<resources::Table, String>, say: &dyn Fn(usize, usize, usize) -> String| {
                         let (subtitle, badge) = match t {
                             Ok(t) => {
@@ -671,12 +728,15 @@ mod extension {
             if self.pods_of == ns {
                 return;
             }
-            match self.pods_seen.get(ns) {
-                Some((at, pods)) if now() - at < FRESH => {
-                    self.pods = pods.clone();
+            // Every namespace's pods, listed a moment ago by the overview, hold this one's.
+            let fresh = |seen: Option<&(i64, Vec<Pod>)>| seen.filter(|(at, _)| now() - at < FRESH).map(|(_, p)| p.clone());
+            let known = fresh(self.pods_seen.get(ns)).or_else(|| fresh(self.pods_seen.get(ALL)).map(|all| all.into_iter().filter(|p| p.namespace == ns).collect()));
+            match known {
+                Some(pods) => {
+                    self.pods = pods;
                     self.pods_of = ns.to_owned();
                 }
-                _ => {
+                None => {
                     let _ = self.load_pods(ns);
                 }
             }
