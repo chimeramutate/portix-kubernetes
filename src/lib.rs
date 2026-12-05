@@ -866,8 +866,8 @@ mod extension {
             let loaded = if range && tab.from.is_none() {
                 None
             } else {
-                let window = logs::window_args(&tab.window, tab.from.as_deref());
-                let until = tab.to.as_deref().filter(|_| range).and_then(logs::utc_secs);
+                let until = logs::range_end(tab.to.as_deref().filter(|_| range), now());
+                let window = logs::window_args(&tab.window, tab.from.as_deref(), until);
                 let list = self.relist.then(|| {
                     let mut a = vec!["--context".to_owned(), self.context()];
                     a.extend(resources::args("pods", &tab.namespace));
@@ -1376,7 +1376,12 @@ mod extension {
             }
             parts.push(Node::row(controls));
             if range && tab.logs.as_ref().is_some_and(|l| l.as_ref().is_ok_and(|l| l.len() >= logs::LINES)) {
-                parts.push(Node::text(format!("Showing the first {} lines from the start. Pick a later start to see more.", logs::LINES), TextStyle::Muted));
+                let note = if logs::range_end(tab.to.as_deref(), now()).is_some() {
+                    format!("Showing the first {} lines from the start. Pick a later start to see more.", logs::LINES)
+                } else {
+                    format!("Showing the newest {} lines. Pick an earlier end to see older ones.", logs::LINES)
+                };
+                parts.push(Node::text(note, TextStyle::Muted));
             }
             parts.push(match &tab.logs {
                 None => Node::text("Pick a time range.", TextStyle::Muted),

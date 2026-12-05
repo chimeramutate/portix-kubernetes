@@ -20,9 +20,11 @@ pub const LIMIT_ARG: &str = "4000000";
 /// kubectl's arguments after `--timestamps` for a window; `from` is an
 /// absolute range's start, already checked. A range reads forward from its
 /// start; [`pick`] drops what is past its end.
-pub fn window_args(window: &str, from: Option<&str>) -> Vec<String> {
+pub fn window_args(window: &str, from: Option<&str>, until: Option<i64>) -> Vec<String> {
     if let (ABSOLUTE, Some(t)) = (window, from) {
-        return vec!["--since-time".into(), t.into(), "--limit-bytes".into(), LIMIT_ARG.into()];
+        // A range ending now is read back from now; one ending earlier, forward from its start.
+        let (cap, n) = if until.is_some() { ("--limit-bytes", LIMIT_ARG) } else { ("--tail", LINES_ARG) };
+        return vec!["--since-time".into(), t.into(), cap.into(), n.into()];
     }
     let since = match window {
         "Last 15 minutes" => Some("15m"),
@@ -37,6 +39,15 @@ pub fn window_args(window: &str, from: Option<&str>) -> Vec<String> {
         None => vec!["--tail".into(), LINES_ARG.into()],
     }
 }
+
+/// A range's end, in seconds since 1970, when it is in the past: kubectl
+/// cannot stop at a time, so such a range is read from its start. An end
+/// within [`NOW_SLACK`] seconds of `now`, or later, is none: the range is
+/// read back from now, its newest lines, like a quick range.
+pub fn range_end(to: Option<&str>, now: i64) -> Option<i64> {
+    to.and_then(utc_secs).filter(|&end| end < now - NOW_SLACK)
+}
+pub const NOW_SLACK: i64 = 300;
 
 /// A time Portix sent in RFC 3339 with the user's offset, checked before
 /// it goes to kubectl.
@@ -405,11 +416,16 @@ mod tests {
 
     #[test]
     fn each_choice_asks_kubectl_for_its_lines() {
-        assert_eq!(window_args("Newest 2000 lines", None), ["--tail", "2000"]);
-        assert_eq!(window_args("Last 1 hour", None), ["--since", "1h", "--tail", "2000"]);
-        assert_eq!(window_args("Last 7 days", None), ["--since", "168h", "--tail", "2000"]);
-        assert_eq!(window_args(ABSOLUTE, None), ["--tail", "2000"], "no range picked yet");
-        assert_eq!(window_args(ABSOLUTE, Some("2026-12-04T09:30:00+07:00")), ["--since-time", "2026-12-04T09:30:00+07:00", "--limit-bytes", LIMIT_ARG]);
+        assert_eq!(window_args("Newest 2000 lines", None, None), ["--tail", "2000"]);
+        assert_eq!(window_args("Last 1 hour", None, None), ["--since", "1h", "--tail", "2000"]);
+        assert_eq!(window_args("Last 7 days", None, None), ["--since", "168h", "--tail", "2000"]);
+        assert_eq!(window_args(ABSOLUTE, None, None), ["--tail", "2000"], "no range picked yet");
+        assert_eq!(window_args(ABSOLUTE, Some("2026-12-04T09:30:00+07:00"), Some(1)), ["--since-time", "2026-12-04T09:30:00+07:00", "--limit-bytes", LIMIT_ARG]);
+        assert_eq!(window_args(ABSOLUTE, Some("2026-12-04T09:30:00+07:00"), None), ["--since-time", "2026-12-04T09:30:00+07:00", "--tail", "2000"], "a range to now: its newest lines");
+        let now = utc_secs("2026-12-05T10:00:00Z").unwrap();
+        assert_eq!(range_end(Some("2026-12-05T17:00:00+07:00"), now), None, "ends now");
+        assert_eq!(range_end(Some("2026-12-05T16:58:00+07:00"), now), None, "a moment ago is now");
+        assert_eq!(range_end(Some("2026-12-05T09:00:00Z"), now), utc_secs("2026-12-05T09:00:00Z"));
     }
 
     #[test]
