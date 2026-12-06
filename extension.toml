@@ -1,6 +1,6 @@
 id = "kubernetes"
 name = "Kubernetes"
-version = "0.1.7"
+version = "0.1.8"
 schema_version = 1
 # Its log view uses the time range and folded lines of Portix 0.1.2.
 min_portix = "0.1.5"
