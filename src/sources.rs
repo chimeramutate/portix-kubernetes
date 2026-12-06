@@ -85,6 +85,12 @@ pub fn expired(e: &str) -> bool {
     e.contains("Unauthorized") || e.contains("must be logged in") || e.contains("401")
 }
 
+/// Whether kubectl failed because the cluster did not answer at all:
+/// refused, timed out, or its name not found.
+pub fn out_of_reach(e: &str) -> bool {
+    ["The connection to the server", "Unable to connect to the server", "connection refused", "i/o timeout", "no such host", "no route to host"].iter().any(|m| e.contains(m))
+}
+
 /// The private file a cluster's kubeconfig goes in.
 pub fn file_name(cluster_id: &str) -> String {
     format!("rancher-{}.yaml", plain(cluster_id))
@@ -132,6 +138,21 @@ mod tests {
         assert!(login_token(r#"{"type":"error","message":"x"}"#).is_err() && login_token("<html>").is_err());
         assert_eq!(login_error("Error from server (Unauthorized): x"), "Rancher refused the username or password.");
         assert!(expired("error: You must be logged in to the server (Unauthorized)") && !expired("connection refused"));
+    }
+
+    #[test]
+    fn a_cluster_out_of_reach_is_told_from_other_errors() {
+        for e in [
+            "The connection to the server 10.20.0.5:6443 was refused - did you specify the right host or port?",
+            "Unable to connect to the server: dial tcp 10.0.0.1:443: i/o timeout",
+            "Unable to connect to the server: dial tcp: lookup api.example: no such host",
+            "Unable to connect to the server: net/http: TLS handshake timeout",
+        ] {
+            assert!(out_of_reach(e), "{e}");
+        }
+        for e in ["Error from server (Forbidden): pods is forbidden", "error: You must be logged in to the server (Unauthorized)", "No resources found"] {
+            assert!(!out_of_reach(e), "{e}");
+        }
     }
 
     #[test]
