@@ -13,6 +13,7 @@ mod pods;
 mod deployments;
 mod resources;
 mod profiles;
+mod hotbar;
 
 /// What kubectl said went wrong, short enough to read: its own message,
 /// without the client library's log lines (`E1203 23:14:24.204709 …
