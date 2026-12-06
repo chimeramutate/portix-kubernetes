@@ -73,7 +73,7 @@ mod extension {
     use crate::pods::{self, Pod};
     use crate::deployments::{self, Deployment};
     use crate::profiles::{self, Kind, Profile};
-    use crate::{files, logs, sources};
+    use crate::{files, hotbar, logs, sources};
 
     /// Where kubectl runs, and with which kubeconfig.
     #[derive(Clone)]
@@ -151,6 +151,7 @@ mod extension {
         }
     }
 
+    #[derive(Clone)]
     struct Context {
         name: String,
         source: Source,
@@ -208,6 +209,21 @@ mod extension {
         servers: Vec<(String, String, String)>,
         profiles: Vec<Profile>,
         form: Option<NewForm>,
+        /// About the last thing done, shown above the rest.
+        notice: Option<String>,
+        /// The clusters in the hotbar, in the user's order.
+        tiles: Vec<hotbar::Tile>,
+        /// The hotbar's clusters out of sight, by id: settings only.
+        parked: HashMap<String, Cluster>,
+        /// The id of the cluster in `cl`, once it is in the hotbar.
+        on: Option<String>,
+        /// What is on screen: a cluster, or the server list.
+        cl: Cluster,
+    }
+
+    /// One cluster: where it runs, what is open in it, and what was read.
+    #[derive(Default)]
+    struct Cluster {
         /// What is open; none is the server list.
         target: Option<Target>,
         /// The connect steps, while the connection failed.
@@ -229,8 +245,6 @@ mod extension {
         tabs: Vec<LogTab>,
         active: usize,
         next_tab: u32,
-        /// About the last thing done, shown above the rest.
-        notice: Option<String>,
         /// Sections listed lately, by (section, namespace): going back to one
         /// within [`FRESH`] seconds shows it again without asking the cluster.
         seen: HashMap<(String, String), Seen>,
@@ -322,6 +336,34 @@ mod extension {
         static STATE: RefCell<State> = RefCell::new(State::default());
     }
 
+    /// Where a cluster runs, as its hotbar id starts.
+    fn target_key(t: &Target) -> String {
+        match t {
+            Target::Local => "local".into(),
+            Target::Server { id, .. } => format!("server/{id}"),
+            Target::Saved(name) => format!("saved/{name}"),
+        }
+    }
+
+    /// A cluster going out of sight keeps what was open in it, not what
+    /// was read: the lines and tables go, all but a moment's worth of the
+    /// sections seen, so coming back reads them anew.
+    fn freeze(mut c: Cluster) -> Cluster {
+        let t = now();
+        c.listing = None;
+        c.overview = None;
+        c.pods.clear();
+        c.pods_of.clear();
+        c.relist = true;
+        for tab in &mut c.tabs {
+            tab.logs = None;
+            tab.full = None;
+        }
+        c.seen.retain(|_, s| t - s.at < FRESH);
+        c.pods_seen.retain(|_, (at, _)| t - *at < FRESH);
+        c
+    }
+
     fn step(label: &str, done: Result<String, String>) -> Step {
         match done {
             Ok(detail) => Step { label: label.into(), state: StepState::Done, detail },
@@ -335,7 +377,7 @@ mod extension {
 
     impl State {
         fn selected(&self) -> Option<&Context> {
-            self.contexts.iter().find(|c| Some(&c.name) == self.context.as_ref())
+            self.cl.contexts.iter().find(|c| Some(&c.name) == self.cl.context.as_ref())
         }
 
         fn source(&self) -> Source {
@@ -343,24 +385,130 @@ mod extension {
         }
 
         fn context(&self) -> String {
-            self.context.clone().unwrap_or_default()
+            self.cl.context.clone().unwrap_or_default()
         }
 
         fn saved_profile(&self) -> Option<&Profile> {
-            match &self.target {
+            match &self.cl.target {
                 Some(Target::Saved(n)) => self.profiles.iter().find(|p| &p.name == n),
                 _ => None,
             }
         }
 
-        /// Back to the server list, reading it again.
+        /// Back to the server list, reading it again; the cluster that was
+        /// open stays in the hotbar. Clusters whose server or connection is
+        /// gone leave it.
         fn list(&mut self) {
+            if !self.loaded {
+                self.tiles = hotbar::parse(&storage::get(hotbar::KEY).unwrap_or_default());
+            }
             self.loaded = true;
-            self.target = None;
-            self.steps = None;
-            self.tabs.clear();
+            self.park();
             self.servers = ssh::profiles().into_iter().map(|p| (p.id, p.name, p.group)).collect();
             self.profiles = saved();
+            let before = self.tiles.len();
+            let (servers, profiles) = (&self.servers, &self.profiles);
+            self.tiles = hotbar::keep_known(std::mem::take(&mut self.tiles), |t| {
+                t == "local" || t.strip_prefix("server/").is_some_and(|id| servers.iter().any(|s| s.0 == id)) || t.strip_prefix("saved/").is_some_and(|n| profiles.iter().any(|p| p.name == n))
+            });
+            if self.tiles.len() != before {
+                let tiles = &self.tiles;
+                self.parked.retain(|id, _| tiles.iter().any(|t| &t.id == id));
+                self.store_tiles();
+            }
+        }
+
+        fn store_tiles(&mut self) {
+            if let Err(e) = storage::set(hotbar::KEY, &hotbar::store(&self.tiles)) {
+                self.notice = Some(format!("Could not save the hotbar: {e}"));
+            }
+        }
+
+        /// The cluster on screen goes out of sight with its settings only;
+        /// one not in the hotbar is let go.
+        fn park(&mut self) {
+            let cl = std::mem::take(&mut self.cl);
+            if let Some(id) = self.on.take() {
+                self.parked.insert(id, freeze(cl));
+            }
+        }
+
+        /// The cluster on screen, once it opened a context, joins the hotbar.
+        fn adopt(&mut self) {
+            let (Some(t), Some(ctx)) = (&self.cl.target, &self.cl.context) else { return };
+            let tile = hotbar::Tile::new(&target_key(t), ctx);
+            self.parked.remove(&tile.id);
+            if !self.tiles.iter().any(|x| x.id == tile.id) {
+                self.tiles.push(tile.clone());
+                self.store_tiles();
+            }
+            self.on = Some(tile.id);
+        }
+
+        /// A hotbar cluster on screen again: as it was left, its section and
+        /// open log read anew; one not read since Portix started connects first.
+        fn open_cluster(&mut self, id: &str) {
+            if self.on.as_deref() == Some(id) && self.cl.steps.is_none() {
+                return;
+            }
+            let Some(tile) = self.tiles.iter().find(|t| t.id == id).cloned() else { return };
+            self.form = None;
+            self.park();
+            match self.parked.remove(id) {
+                Some(cl) if !cl.contexts.is_empty() => {
+                    self.cl = cl;
+                    self.on = Some(tile.id);
+                    // A log section loads its open tab, whose lines were let go.
+                    self.show_section();
+                }
+                _ => match self.target_from(&tile.target) {
+                    Some(t) => self.connect_to(t, Some(&tile.title)),
+                    None => self.list(),
+                },
+            }
+        }
+
+        /// Another context of the same server: a cluster of its own.
+        fn switch_context(&mut self, ctx: String) {
+            let Some(t) = self.cl.target.clone() else { return };
+            let id = hotbar::cluster_id(&target_key(&t), &ctx);
+            if self.parked.get(&id).is_some_and(|c| !c.contexts.is_empty()) {
+                return self.open_cluster(&id);
+            }
+            let contexts = self.cl.contexts.clone();
+            self.park();
+            self.cl.target = Some(t);
+            self.cl.contexts = contexts;
+            self.cl.context = Some(ctx);
+            self.open_context();
+            self.adopt();
+        }
+
+        fn remove_tile(&mut self, id: &str) {
+            let Some(at) = self.tiles.iter().position(|t| t.id == id) else { return };
+            self.tiles.remove(at);
+            self.parked.remove(id);
+            self.store_tiles();
+            if self.on.as_deref() == Some(id) {
+                self.on = None;
+                self.cl = Cluster::default();
+                match hotbar::after_remove(&self.tiles, at) {
+                    Some(next) => self.open_cluster(&next),
+                    None => self.list(),
+                }
+            }
+        }
+
+        /// A tile's target as it is now: None when its server or connection is gone.
+        fn target_from(&self, key: &str) -> Option<Target> {
+            if key == "local" {
+                return Some(Target::Local);
+            }
+            if let Some(id) = key.strip_prefix("server/") {
+                return self.servers.iter().find(|s| s.0 == id).map(|s| Target::Server { id: s.0.clone(), name: s.1.clone() });
+            }
+            let name = key.strip_prefix("saved/")?;
+            self.profiles.iter().any(|p| p.name == name).then(|| Target::Saved(name.to_owned()))
         }
 
         /// The card clicked, by its id.
@@ -378,19 +526,27 @@ mod extension {
         /// Connects as Portix does: the server, then kubectl, then the
         /// cluster. All done opens the pods; a failed step stays on screen.
         fn connect(&mut self, target: Target) {
+            self.connect_to(target, None)
+        }
+
+        /// As [`connect`](Self::connect), opening context `want` when the
+        /// server has it, else its current one.
+        fn connect_to(&mut self, target: Target, want: Option<&str>) {
+            self.park();
             self.form = None;
-            self.target = Some(target.clone());
-            self.steps = None;
-            self.contexts.clear();
-            self.context = None;
-            self.namespaces.clear();
-            self.listing = None;
-            self.overview = None;
+            self.cl.target = Some(target.clone());
+            self.cl.steps = None;
+            self.cl.contexts.clear();
+            // Kept while connecting, so Try again asks for the same context.
+            self.cl.context = want.map(str::to_owned);
+            self.cl.namespaces.clear();
+            self.cl.listing = None;
+            self.cl.overview = None;
 
             let labels = ["Server", "kubectl", "Cluster"];
             let fail = |s: &mut State, mut done: Vec<Step>| {
                 done.extend(labels[done.len()..].iter().map(|l| waiting(l)));
-                s.steps = Some(done);
+                s.cl.steps = Some(done);
             };
             let mut done = Vec::new();
 
@@ -459,23 +615,30 @@ mod extension {
                 return fail(self, done);
             }
 
-            self.contexts = contexts;
-            self.context = self.contexts.first().map(|c| c.name.clone());
-            self.namespaces = namespaces;
+            self.cl.contexts = contexts;
+            let first = self.cl.contexts.first().map(|c| c.name.clone());
+            let wanted = want.filter(|w| self.cl.contexts.iter().any(|c| c.name == *w)).map(str::to_owned);
+            // The namespaces read were the first context's.
+            if wanted.is_some() && wanted != first {
+                namespaces.clear();
+            }
+            self.cl.context = wanted.or(first);
+            self.cl.namespaces = namespaces;
             self.open_context();
+            self.adopt();
         }
 
         /// A context opens on its overview, every namespace at once.
         fn open_context(&mut self) {
-            self.namespace = Some(ALL.into());
-            self.section = OVERVIEW.into();
-            self.tabs.clear();
-            self.pods.clear();
-            self.pods_of.clear();
-            self.seen.clear();
-            self.pods_seen.clear();
-            self.deployment = None;
-            if self.namespaces.is_empty() {
+            self.cl.namespace = Some(ALL.into());
+            self.cl.section = OVERVIEW.into();
+            self.cl.tabs.clear();
+            self.cl.pods.clear();
+            self.cl.pods_of.clear();
+            self.cl.seen.clear();
+            self.cl.pods_seen.clear();
+            self.cl.deployment = None;
+            if self.cl.namespaces.is_empty() {
                 self.load_namespaces();
             }
             self.load_section();
@@ -484,13 +647,13 @@ mod extension {
         fn load_namespaces(&mut self) {
             // Some users may list pods in a namespace but not list namespaces: keep the one we have.
             let (source, ctx) = (self.source(), self.context());
-            self.namespaces = kubectl(&source, &["--context", &ctx, "get", "namespaces", "-o", "json"])
+            self.cl.namespaces = kubectl(&source, &["--context", &ctx, "get", "namespaces", "-o", "json"])
                 .and_then(|b| pods::parse_namespaces(&b))
-                .unwrap_or_else(|_| self.namespace.iter().filter(|n| *n != ALL).cloned().collect());
+                .unwrap_or_else(|_| self.cl.namespace.iter().filter(|n| *n != ALL).cloned().collect());
         }
 
         fn ns(&self) -> String {
-            self.namespace.clone().unwrap_or_else(|| ALL.into())
+            self.cl.namespace.clone().unwrap_or_else(|| ALL.into())
         }
 
         /// The namespace a new log tab reads: every namespace is too many,
@@ -501,7 +664,7 @@ mod extension {
                 return ns;
             }
             let system = |n: &str| n.starts_with("kube-") || n.starts_with("cattle-") || n.starts_with("fleet-") || n.ends_with("-system") || n.is_empty();
-            self.pods.iter().map(|p| p.namespace.as_str()).find(|n| !system(n)).unwrap_or("default").to_owned()
+            self.cl.pods.iter().map(|p| p.namespace.as_str()).find(|n| !system(n)).unwrap_or("default").to_owned()
         }
 
         /// kubectl's answer listing `kind` in the namespace chosen.
@@ -533,21 +696,21 @@ mod extension {
         }
 
         fn keep_pods(&mut self, namespace: &str, pods: Vec<Pod>) {
-            self.pods_seen.insert(namespace.to_owned(), (now(), pods.clone()));
-            self.pods = pods;
-            self.pods_of = namespace.to_owned();
+            self.cl.pods_seen.insert(namespace.to_owned(), (now(), pods.clone()));
+            self.cl.pods = pods;
+            self.cl.pods_of = namespace.to_owned();
         }
 
         /// The open section: as listed a moment ago, or from the cluster.
         fn show_section(&mut self) {
-            let key = (self.section.clone(), self.ns());
-            match self.seen.get(&key) {
+            let key = (self.cl.section.clone(), self.ns());
+            match self.cl.seen.get(&key) {
                 Some(seen) if now() - seen.at < FRESH => {
-                    self.listing = seen.listing.clone();
-                    self.overview = seen.overview.clone();
+                    self.cl.listing = seen.listing.clone();
+                    self.cl.overview = seen.overview.clone();
                     if let Some((pods, of)) = seen.pods.clone() {
-                        self.pods = pods;
-                        self.pods_of = of;
+                        self.cl.pods = pods;
+                        self.cl.pods_of = of;
                     }
                 }
                 _ => self.load_section(),
@@ -557,24 +720,24 @@ mod extension {
         /// The open section again, from the cluster; kept when it listed fine.
         fn load_section(&mut self) {
             self.fetch_section();
-            let ok = match self.section.as_str() {
+            let ok = match self.cl.section.as_str() {
                 LOGS => false,
-                OVERVIEW => self.overview.as_ref().is_some_and(|(cards, _)| cards.iter().all(|c| !c.badge.is_empty())),
-                _ => matches!(self.listing, Some(Ok(_))),
+                OVERVIEW => self.cl.overview.as_ref().is_some_and(|(cards, _)| cards.iter().all(|c| !c.badge.is_empty())),
+                _ => matches!(self.cl.listing, Some(Ok(_))),
             };
-            let key = (self.section.clone(), self.ns());
+            let key = (self.cl.section.clone(), self.ns());
             if ok {
-                let pods = matches!(self.section.as_str(), OVERVIEW | "pods").then(|| (self.pods.clone(), self.pods_of.clone()));
-                self.seen.insert(key, Seen { at: now(), listing: self.listing.clone(), overview: self.overview.clone(), pods });
+                let pods = matches!(self.cl.section.as_str(), OVERVIEW | "pods").then(|| (self.cl.pods.clone(), self.cl.pods_of.clone()));
+                self.cl.seen.insert(key, Seen { at: now(), listing: self.cl.listing.clone(), overview: self.cl.overview.clone(), pods });
             } else {
-                self.seen.remove(&key);
+                self.cl.seen.remove(&key);
             }
         }
 
         fn fetch_section(&mut self) {
             let (now, ns) = (now(), self.ns());
             let all = ns == ALL;
-            match self.section.clone().as_str() {
+            match self.cl.section.clone().as_str() {
                 OVERVIEW => {
                     // Nodes, pods and events, asked all at once.
                     let mut got = self.get_all(&[("nodes", &ns), ("pods", &ns), ("events", &ns)]).into_iter();
@@ -583,7 +746,7 @@ mod extension {
                     let nodes = nodes.and_then(|b| resources::table("nodes", &b, now, false));
                     let pods = pods.and_then(|b| pods::parse_pods(&b)).map(|p| {
                         self.keep_pods(&ns, p);
-                        resources::pod_table(&self.pods, now, false)
+                        resources::pod_table(&self.cl.pods, now, false)
                     });
                     let events = events.and_then(|b| resources::table("events", &b, now, all));
                     let card = |id: &str, title: &str, t: &Result<resources::Table, String>, say: &dyn Fn(usize, usize, usize) -> String| {
@@ -607,10 +770,10 @@ mod extension {
                         columns.truncate(200);
                         columns
                     });
-                    self.overview = Some((cards, warnings));
+                    self.cl.overview = Some((cards, warnings));
                 }
                 LOGS => {
-                    if self.tabs.is_empty() {
+                    if self.cl.tabs.is_empty() {
                         self.add_tab();
                     } else if self.tab().is_some_and(|t| t.logs.is_none()) {
                         self.load_logs();
@@ -618,9 +781,9 @@ mod extension {
                 }
                 "pods" => {
                     let loaded = self.load_pods(&ns);
-                    self.listing = Some(loaded.map(|_| resources::pod_table(&self.pods, now, all)));
+                    self.cl.listing = Some(loaded.map(|_| resources::pod_table(&self.cl.pods, now, all)));
                 }
-                kind => self.listing = Some(self.get(kind, &ns).and_then(|b| resources::table(kind, &b, now, all))),
+                kind => self.cl.listing = Some(self.get(kind, &ns).and_then(|b| resources::table(kind, &b, now, all))),
             }
         }
 
@@ -643,14 +806,14 @@ mod extension {
             let ingresses = answers.next().and_then(Result::ok).unwrap_or_default();
             let routes = read.as_ref().map(|d| deployments::routes(&d.pod_labels, &services, &ingresses)).unwrap_or_default();
             self.pods_for(ns);
-            let tab = self.deployment.as_ref().filter(|o| o.id == id).map_or_else(|| "pods".to_owned(), |o| o.tab.clone());
+            let tab = self.cl.deployment.as_ref().filter(|o| o.id == id).map_or_else(|| "pods".to_owned(), |o| o.tab.clone());
             let yaml = (tab == "yaml").then(|| self.one_deployment(kind, ns, name, "yaml"));
-            self.deployment = Some(OpenDeployment { kind, id: id.to_owned(), read, routes, yaml, ask: None, target: None, tab });
+            self.cl.deployment = Some(OpenDeployment { kind, id: id.to_owned(), read, routes, yaml, ask: None, target: None, tab });
         }
 
         /// The change the user confirmed, then the page read again.
         fn change_deployment(&mut self) {
-            let Some(open) = &self.deployment else { return };
+            let Some(open) = &self.cl.deployment else { return };
             let (Some(ask), Some((ns, name))) = (open.ask, open.id.split_once('/')) else { return };
             let (kind, id, ns, name) = (open.kind, open.id.clone(), ns.to_owned(), name.to_owned());
             let (source, ctx) = (self.source(), self.context());
@@ -669,18 +832,18 @@ mod extension {
                 (Err(e), _) => e,
             });
             // What was listed before the change is not true any more.
-            self.seen.retain(|(section, _), _| workload(section).is_none() && section != "pods" && section != OVERVIEW);
-            self.pods_seen.remove(&ns);
-            self.pods_of.clear();
+            self.cl.seen.retain(|(section, _), _| workload(section).is_none() && section != "pods" && section != OVERVIEW);
+            self.cl.pods_seen.remove(&ns);
+            self.cl.pods_of.clear();
             self.open_deployment(kind, &id);
         }
 
         /// The ticked deployments or statefulsets redeployed together, once confirmed.
         fn redeploy_checked(&mut self) {
-            let Some(kind) = workload(&self.section) else { return };
+            let Some(kind) = workload(&self.cl.section) else { return };
             let (source, ctx) = (self.source(), self.context());
-            let ids = std::mem::take(&mut self.checked);
-            self.ask_checked = false;
+            let ids = std::mem::take(&mut self.cl.checked);
+            self.cl.ask_checked = false;
             let calls = ids
                 .iter()
                 .filter_map(|id| id.split_once('/'))
@@ -692,57 +855,57 @@ mod extension {
                 0 => format!("Redeployed {} {kind}s: their pods are replaced one by one.", ids.len()),
                 n => format!("{n} of {} could not be redeployed. {}", ids.len(), failed.join(" · ")),
             });
-            self.seen.retain(|(section, _), _| workload(section).is_none() && section != "pods" && section != OVERVIEW);
-            self.pods_seen.clear();
-            self.pods_of.clear();
+            self.cl.seen.retain(|(section, _), _| workload(section).is_none() && section != "pods" && section != OVERVIEW);
+            self.cl.pods_seen.clear();
+            self.cl.pods_of.clear();
             self.load_section();
         }
 
         fn open_section(&mut self, section: &str) {
             if resources::known(section) {
-                self.deployment = None;
-                self.checked.clear();
-                self.ask_checked = false;
-                self.section = section.to_owned();
+                self.cl.deployment = None;
+                self.cl.checked.clear();
+                self.cl.ask_checked = false;
+                self.cl.section = section.to_owned();
                 self.show_section();
             }
         }
 
         fn tab(&self) -> Option<&LogTab> {
-            self.tabs.get(self.active)
+            self.cl.tabs.get(self.cl.active)
         }
 
         fn tab_mut(&mut self) -> Option<&mut LogTab> {
-            self.tabs.get_mut(self.active)
+            self.cl.tabs.get_mut(self.cl.active)
         }
 
         /// A new tab with every pod of the namespace.
         fn add_tab(&mut self) {
-            self.next_tab += 1;
+            self.cl.next_tab += 1;
             let ns = self.log_ns();
-            self.tabs.push(LogTab::new(self.next_tab, ns.clone()));
-            self.active = self.tabs.len() - 1;
+            self.cl.tabs.push(LogTab::new(self.cl.next_tab, ns.clone()));
+            self.cl.active = self.cl.tabs.len() - 1;
             self.pods_for(&ns);
             self.load_logs();
         }
 
         /// The pods a tab picks from are the ones of its namespace.
         fn pods_for(&mut self, ns: &str) {
-            if self.pods_of == ns {
+            if self.cl.pods_of == ns {
                 return;
             }
             // Every namespace's pods, listed a moment ago by the overview, hold this one's.
             let fresh = |seen: Option<&(i64, Vec<Pod>)>| seen.filter(|(at, _)| now() - at < FRESH).map(|(_, p)| p.clone());
-            let known = fresh(self.pods_seen.get(ns)).or_else(|| fresh(self.pods_seen.get(ALL)).map(|all| all.into_iter().filter(|p| p.namespace == ns).collect()));
+            let known = fresh(self.cl.pods_seen.get(ns)).or_else(|| fresh(self.cl.pods_seen.get(ALL)).map(|all| all.into_iter().filter(|p| p.namespace == ns).collect()));
             // Listed longer ago: the log starts from those at once, and they are listed again with it.
             let old = |seen: Option<&(i64, Vec<Pod>)>| seen.map(|(_, p)| p.clone());
-            let stale = || old(self.pods_seen.get(ns)).or_else(|| old(self.pods_seen.get(ALL)).map(|all| all.into_iter().filter(|p| p.namespace == ns).collect()));
+            let stale = || old(self.cl.pods_seen.get(ns)).or_else(|| old(self.cl.pods_seen.get(ALL)).map(|all| all.into_iter().filter(|p| p.namespace == ns).collect()));
             // An empty old list may just predate the pods: that one is asked first.
             match known.map(|p| (p, false)).or_else(|| stale().filter(|p: &Vec<Pod>| !p.is_empty()).map(|p| (p, true))) {
                 Some((pods, relist)) => {
-                    self.pods = pods;
-                    self.pods_of = ns.to_owned();
-                    self.relist = relist;
+                    self.cl.pods = pods;
+                    self.cl.pods_of = ns.to_owned();
+                    self.cl.relist = relist;
                 }
                 None => {
                     let _ = self.load_pods(ns);
@@ -751,22 +914,22 @@ mod extension {
         }
 
         fn select_tab(&mut self, id: &str) {
-            let Some(ix) = self.tabs.iter().position(|t| t.id.to_string() == id) else { return };
-            self.active = ix;
-            let ns = self.tabs[ix].namespace.clone();
+            let Some(ix) = self.cl.tabs.iter().position(|t| t.id.to_string() == id) else { return };
+            self.cl.active = ix;
+            let ns = self.cl.tabs[ix].namespace.clone();
             self.pods_for(&ns);
         }
 
         fn close_tab(&mut self, id: &str) {
-            let Some(ix) = self.tabs.iter().position(|t| t.id.to_string() == id) else { return };
-            self.tabs.remove(ix);
-            if self.tabs.is_empty() {
+            let Some(ix) = self.cl.tabs.iter().position(|t| t.id.to_string() == id) else { return };
+            self.cl.tabs.remove(ix);
+            if self.cl.tabs.is_empty() {
                 return self.add_tab();
             }
-            if self.active >= ix && self.active > 0 {
-                self.active -= 1;
+            if self.cl.active >= ix && self.cl.active > 0 {
+                self.cl.active -= 1;
             }
-            let id = self.tabs[self.active].id.to_string();
+            let id = self.cl.tabs[self.cl.active].id.to_string();
             self.select_tab(&id);
         }
 
@@ -784,16 +947,16 @@ mod extension {
         /// A pod's log, by `namespace/name`: in its own tab, or in the one open.
         fn open_pod(&mut self, id: &str, new_tab: bool) {
             let Some((ns, name)) = id.split_once('/') else { return };
-            let containers = self.pods.iter().find(|p| p.namespace == ns && p.name == name).map(|p| p.containers.clone()).unwrap_or_default();
-            self.section = LOGS.into();
+            let containers = self.cl.pods.iter().find(|p| p.namespace == ns && p.name == name).map(|p| p.containers.clone()).unwrap_or_default();
+            self.cl.section = LOGS.into();
             if new_tab {
-                if let Some(ix) = self.tabs.iter().position(|t| t.namespace == ns && t.pod.as_deref() == Some(name)) {
-                    self.active = ix;
+                if let Some(ix) = self.cl.tabs.iter().position(|t| t.namespace == ns && t.pod.as_deref() == Some(name)) {
+                    self.cl.active = ix;
                     return self.load_logs();
                 }
-                self.next_tab += 1;
-                self.tabs.push(LogTab::new(self.next_tab, ns.to_owned()));
-                self.active = self.tabs.len() - 1;
+                self.cl.next_tab += 1;
+                self.cl.tabs.push(LogTab::new(self.cl.next_tab, ns.to_owned()));
+                self.cl.active = self.cl.tabs.len() - 1;
             }
             let Some(t) = self.tab_mut() else { return };
             t.namespace = ns.to_owned();
@@ -809,9 +972,9 @@ mod extension {
         fn logs_since(&self, tab: &LogTab, window: &[String], until: Option<i64>, list: Option<Vec<String>>) -> (Result<String, String>, Option<Result<String, String>>) {
             let (source, ctx) = (self.source(), self.context());
             // Every pod: each on its own, all at once, when the pods are known.
-            if tab.pod.is_none() && self.pods_of == tab.namespace {
+            if tab.pod.is_none() && self.cl.pods_of == tab.namespace {
                 let calls: Vec<Vec<String>> = self
-                    .pods
+                    .cl.pods
                     .iter()
                     .filter(|p| p.namespace == tab.namespace)
                     .map(|p| {
@@ -869,14 +1032,14 @@ mod extension {
             } else {
                 let until = logs::range_end(tab.to.as_deref().filter(|_| range), now());
                 let window = logs::window_args(&tab.window, tab.from.as_deref(), until);
-                let list = self.relist.then(|| {
+                let list = self.cl.relist.then(|| {
                     let mut a = vec!["--context".to_owned(), self.context()];
                     a.extend(resources::args("pods", &tab.namespace));
                     a
                 });
                 let ns = tab.namespace.clone();
                 let (got, listed) = self.logs_since(tab, &window, until, list);
-                self.relist = false;
+                self.cl.relist = false;
                 if let Some(pods) = listed.and_then(|b| b.ok()).and_then(|b| pods::parse_pods(&b).ok()) {
                     self.keep_pods(&ns, pods);
                 }
@@ -1025,7 +1188,7 @@ mod extension {
 
         /// A connection that failed: how far it got, and what to do.
         fn failed(&self, steps: &[Step]) -> Node {
-            let name = self.target.as_ref().map(Target::name).unwrap_or_default();
+            let name = self.cl.target.as_ref().map(Target::name).unwrap_or_default();
             let mut parts = Vec::new();
             self.notice(&mut parts);
             parts.push(Node::text(format!("Connecting to {name}"), TextStyle::Title));
@@ -1045,15 +1208,15 @@ mod extension {
 
         /// The column at the left: back, the context and namespace, the sections.
         fn side(&self) -> Vec<Node> {
-            let name = self.target.as_ref().map(Target::name).unwrap_or_default();
+            let name = self.cl.target.as_ref().map(Target::name).unwrap_or_default();
             let mut namespaces = vec![ALL.to_owned()];
-            namespaces.extend(self.namespaces.iter().cloned());
+            namespaces.extend(self.cl.namespaces.iter().cloned());
             let mut parts = vec![
                 Node::row(vec![Node::Button { id: "back".into(), label: "← Servers".into(), primary: false }, Node::Button { id: "refresh".into(), label: "Refresh".into(), primary: false }]),
                 Node::text(name, TextStyle::Title),
-                Node::Select { id: "context".into(), label: "Context".into(), options: self.contexts.iter().map(|c| c.name.clone()).collect(), selected: self.context.clone() },
-                Node::Select { id: "namespace".into(), label: "Namespace".into(), options: namespaces, selected: self.namespace.clone() },
-                Node::Nav { id: "nav".into(), groups: resources::nav(), selected: Some(self.section.clone()) },
+                Node::Select { id: "context".into(), label: "Context".into(), options: self.cl.contexts.iter().map(|c| c.name.clone()).collect(), selected: self.cl.context.clone() },
+                Node::Select { id: "namespace".into(), label: "Namespace".into(), options: namespaces, selected: self.cl.namespace.clone() },
+                Node::Nav { id: "nav".into(), groups: resources::nav(), selected: Some(self.cl.section.clone()) },
             ];
             if self.saved_profile().is_some() {
                 parts.push(Node::Button { id: "remove".into(), label: "Remove connection".into(), primary: false });
@@ -1104,10 +1267,10 @@ mod extension {
                 parts.push(Node::Empty { title: "The Rancher login has expired".into(), text: "Type the password again to get a new token.".into() });
                 parts.push(Node::Form { id: "relogin".into(), fields: vec![Field { name: "password".into(), label: "Password".into(), placeholder: String::new(), secret: true }], submit: "Log in again".into() });
             }
-            match self.section.as_str() {
+            match self.cl.section.as_str() {
                 OVERVIEW => self.overview_view(&mut parts),
                 LOGS => self.logs_view(&mut parts),
-                _ if self.deployment.is_some() => self.deployment_view(&mut parts),
+                _ if self.cl.deployment.is_some() => self.deployment_view(&mut parts),
                 _ => self.listing_view(&mut parts),
             }
             parts
@@ -1115,8 +1278,8 @@ mod extension {
 
         /// A Rancher token that stopped working while browsing.
         fn expired(&self) -> bool {
-            let listing = self.listing.as_ref().and_then(|l| l.as_ref().err()).filter(|_| self.section != OVERVIEW && self.section != LOGS);
-            let overview = self.overview.iter().flat_map(|(c, _)| c.iter()).filter(|c| c.badge.is_empty()).map(|c| &c.subtitle).filter(|_| self.section == OVERVIEW);
+            let listing = self.cl.listing.as_ref().and_then(|l| l.as_ref().err()).filter(|_| self.cl.section != OVERVIEW && self.cl.section != LOGS);
+            let overview = self.cl.overview.iter().flat_map(|(c, _)| c.iter()).filter(|c| c.badge.is_empty()).map(|c| &c.subtitle).filter(|_| self.cl.section == OVERVIEW);
             self.saved_profile().is_some_and(|p| p.kind == Kind::Rancher) && listing.into_iter().chain(overview).any(|e| sources::expired(e))
         }
 
@@ -1129,7 +1292,7 @@ mod extension {
 
         fn overview_view(&self, parts: &mut Vec<Node>) {
             parts.push(Node::text(format!("Overview · {}", self.where_()), TextStyle::Title));
-            let Some((cards, warnings)) = &self.overview else { return };
+            let Some((cards, warnings)) = &self.cl.overview else { return };
             parts.push(Node::Cards { id: "overview".into(), cards: cards.clone(), search: None });
             match warnings {
                 Ok(rows) if rows.is_empty() => parts.push(Node::text("No warning events.", TextStyle::Muted)),
@@ -1149,7 +1312,7 @@ mod extension {
         /// runs (− and +), a change to confirm, then its containers, where it
         /// is reached, its conditions and pods, or its YAML when asked.
         fn deployment_view(&self, parts: &mut Vec<Node>) {
-            let Some(open) = &self.deployment else { return };
+            let Some(open) = &self.cl.deployment else { return };
             let name = open.id.split_once('/').map_or(open.id.as_str(), |(_, n)| n);
             let stateful = open.kind == "statefulset";
             let back = format!("\u{2190} {}", if stateful { "StatefulSets" } else { "Deployments" });
@@ -1216,7 +1379,7 @@ mod extension {
                 copy: true,
             });
             // The rest in tabs, the pods first: one part at a time, not one long page.
-            let owned: Vec<Pod> = self.pods.iter().filter(|p| d.owns(p)).cloned().collect();
+            let owned: Vec<Pod> = self.cl.pods.iter().filter(|p| d.owns(p)).cloned().collect();
             let port_count: usize = open.routes.iter().map(|r| r.ports.len()).sum();
             let mut tabs = vec![
                 ("pods", format!("Pods ({})", owned.len())),
@@ -1289,9 +1452,9 @@ mod extension {
         }
 
         fn listing_view(&self, parts: &mut Vec<Node>) {
-            let label = resources::label(&self.section);
-            let scope = if resources::cluster_wide(&self.section) { "cluster".to_owned() } else { self.where_() };
-            match &self.listing {
+            let label = resources::label(&self.cl.section);
+            let scope = if resources::cluster_wide(&self.cl.section) { "cluster".to_owned() } else { self.where_() };
+            match &self.cl.listing {
                 None => {}
                 Some(Err(e)) => {
                     parts.push(Node::text(label, TextStyle::Title));
@@ -1299,17 +1462,17 @@ mod extension {
                 }
                 Some(Ok(t)) if t.rows.is_empty() => parts.push(Node::Empty { title: format!("No {label}"), text: format!("There are none in {scope}.") }),
                 Some(Ok(t)) => {
-                    let deploys = workload(&self.section).is_some();
-                    let hint = match self.section.as_str() {
+                    let deploys = workload(&self.cl.section).is_some();
+                    let hint = match self.cl.section.as_str() {
                         "pods" => " · click a pod for its log",
                         "deployments" | "statefulsets" => " · click one for its page, tick some to redeploy them together",
                         _ => "",
                     };
                     parts.push(Node::row(vec![Node::text(label, TextStyle::Title), Node::text(format!("{} in {scope}{hint}", t.rows.len()), TextStyle::Muted)]));
-                    if deploys && !self.checked.is_empty() {
-                        let n = self.checked.len();
-                        let names: Vec<&str> = self.checked.iter().map(|id| id.split_once('/').map_or(id.as_str(), |(_, n)| n)).collect();
-                        if self.ask_checked {
+                    if deploys && !self.cl.checked.is_empty() {
+                        let n = self.cl.checked.len();
+                        let names: Vec<&str> = self.cl.checked.iter().map(|id| id.split_once('/').map_or(id.as_str(), |(_, n)| n)).collect();
+                        if self.cl.ask_checked {
                             parts.push(Node::text(format!("Redeploy {n} {}? Their pods are replaced one by one: {}.", label.to_lowercase(), names.join(", ")), TextStyle::Title));
                             parts.push(Node::row(vec![Node::Button { id: "confirm-checked".into(), label: format!("Redeploy {n}"), primary: true }, Node::Button { id: "cancel-checked".into(), label: "Cancel".into(), primary: false }]));
                         } else {
@@ -1326,7 +1489,7 @@ mod extension {
                         rows: t.rows.clone(),
                         selected: None,
                         search: Some(format!("Search {label}")),
-                        checked: deploys.then(|| self.checked.clone()),
+                        checked: deploys.then(|| self.cl.checked.clone()),
                         copy: false,
                     });
                 }
@@ -1338,12 +1501,12 @@ mod extension {
             let Some(tab) = self.tab() else { return };
             parts.push(Node::Tabs {
                 id: "tabs".into(),
-                tabs: self.tabs.iter().map(|t| Tab { id: t.id.to_string(), label: t.label() }).collect(),
+                tabs: self.cl.tabs.iter().map(|t| Tab { id: t.id.to_string(), label: t.label() }).collect(),
                 selected: Some(tab.id.to_string()),
                 closable: true,
                 add: Some("New tab".into()),
             });
-            let pod = tab.pod.as_ref().and_then(|n| self.pods.iter().find(|p| &p.name == n && p.namespace == tab.namespace));
+            let pod = tab.pod.as_ref().and_then(|n| self.cl.pods.iter().find(|p| &p.name == n && p.namespace == tab.namespace));
             match (&tab.pod, pod) {
                 (Some(_), Some(pod)) => {
                     let age = pod.row(now()).cells.get(4).cloned().unwrap_or_default();
@@ -1357,8 +1520,8 @@ mod extension {
                 _ => {}
             }
             let mut pods = vec![ALL_PODS.to_owned()];
-            pods.extend(self.pods.iter().filter(|p| p.namespace == tab.namespace).map(|p| p.name.clone()));
-            let mut controls = vec![Node::Select { id: "log-namespace".into(), label: "Namespace".into(), options: self.namespaces.clone(), selected: Some(tab.namespace.clone()) }];
+            pods.extend(self.cl.pods.iter().filter(|p| p.namespace == tab.namespace).map(|p| p.name.clone()));
+            let mut controls = vec![Node::Select { id: "log-namespace".into(), label: "Namespace".into(), options: self.cl.namespaces.clone(), selected: Some(tab.namespace.clone()) }];
             controls.push(Node::Select { id: "pod".into(), label: "Pod".into(), options: pods, selected: Some(tab.pod.clone().unwrap_or_else(|| ALL_PODS.into())) });
             if tab.pod.is_some() {
                 controls.push(Node::Select { id: "container".into(), label: "Container".into(), options: tab.containers.clone(), selected: tab.container.clone() });
@@ -1392,14 +1555,19 @@ mod extension {
             });
         }
 
+        /// The screen, beside the hotbar once a cluster is in it.
         fn view(&self) -> Node {
-            if self.target.is_none() {
-                return self.pick();
+            let screen = if self.cl.target.is_none() {
+                self.pick()
+            } else if let Some(steps) = &self.cl.steps {
+                self.failed(steps)
+            } else {
+                Node::Split { side: self.side(), main: self.main() }
+            };
+            if self.tiles.is_empty() {
+                return screen;
             }
-            if let Some(steps) = &self.steps {
-                return self.failed(steps);
-            }
-            Node::Split { side: self.side(), main: self.main() }
+            Node::Hotbar { id: "clusters".into(), items: hotbar::items(&self.tiles), selected: self.on.clone(), add: true, main: Box::new(screen) }
         }
     }
 
@@ -1485,20 +1653,21 @@ mod extension {
                     },
                     "back" => s.list(),
                     "retry" => {
-                        if let Some(t) = s.target.clone() {
-                            s.connect(t);
+                        if let Some(t) = s.cl.target.clone() {
+                            let want = s.cl.context.clone();
+                            s.connect_to(t, want.as_deref());
                         }
                     }
                     "refresh" => {
                         s.load_namespaces();
-                        if let Some((kind, id)) = s.deployment.as_ref().map(|o| (o.kind, o.id.clone())) {
-                            s.pods_of.clear();
-                            s.pods_seen.clear();
+                        if let Some((kind, id)) = s.cl.deployment.as_ref().map(|o| (o.kind, o.id.clone())) {
+                            s.cl.pods_of.clear();
+                            s.cl.pods_seen.clear();
                             s.open_deployment(kind, &id);
                             return;
                         }
                         s.load_section();
-                        if s.section == LOGS {
+                        if s.cl.section == LOGS {
                             s.load_logs();
                         }
                     }
@@ -1517,18 +1686,24 @@ mod extension {
                     "new-file" | "new-rancher" => s.save_new(&value),
                     "remove" => s.remove(),
                     "relogin" => s.relogin(&value),
-                    "context" => {
-                        s.context = Some(value);
-                        s.namespaces.clear();
-                        s.open_context();
-                    }
+                    "context" => s.switch_context(value),
+                    "clusters" => match hotbar::event(&value) {
+                        Some(hotbar::Event::Open(id)) => s.open_cluster(&id),
+                        Some(hotbar::Event::Remove(id)) => s.remove_tile(&id),
+                        Some(hotbar::Event::Move(id, to)) => {
+                            hotbar::moved(&mut s.tiles, &id, to);
+                            s.store_tiles();
+                        }
+                        Some(hotbar::Event::Add) => s.list(),
+                        None => {}
+                    },
                     // A namespace narrows the section; in the logs, the open tab reads it.
                     "namespace" => {
-                        s.namespace = Some(value);
-                        s.deployment = None;
-                        s.checked.clear();
-                        s.ask_checked = false;
-                        if s.section == LOGS {
+                        s.cl.namespace = Some(value);
+                        s.cl.deployment = None;
+                        s.cl.checked.clear();
+                        s.cl.ask_checked = false;
+                        if s.cl.section == LOGS {
                             let ns = s.log_ns();
                             s.show_all(ns);
                         } else {
@@ -1537,71 +1712,71 @@ mod extension {
                     }
                     "nav" | "overview" => s.open_section(&value),
                     "log-namespace" => s.show_all(value),
-                    "resources" if s.section == "pods" => s.open_pod(&value, true),
-                    "resources" if workload(&s.section).is_some() => {
-                        if let Some(kind) = workload(&s.section) {
+                    "resources" if s.cl.section == "pods" => s.open_pod(&value, true),
+                    "resources" if workload(&s.cl.section).is_some() => {
+                        if let Some(kind) = workload(&s.cl.section) {
                             s.open_deployment(kind, &value);
                         }
                     }
                     "deployment-pods" => s.open_pod(&value, true),
                     "deployment-back" => {
-                        s.deployment = None;
+                        s.cl.deployment = None;
                         s.show_section();
                     }
                     // The YAML is read when its tab opens.
                     "detail-tabs" => {
-                        let yaml = match s.deployment.as_ref().and_then(|o| Some(o.kind).zip(o.id.split_once('/'))) {
+                        let yaml = match s.cl.deployment.as_ref().and_then(|o| Some(o.kind).zip(o.id.split_once('/'))) {
                             Some((kind, (ns, name))) if value == "yaml" => Some(s.one_deployment(kind, ns, name, "yaml")),
                             _ => None,
                         };
-                        if let Some(o) = &mut s.deployment {
+                        if let Some(o) = &mut s.cl.deployment {
                             o.tab = value;
                             o.yaml = yaml;
                         }
                     }
                     "redeploy" => {
-                        if let Some(o) = &mut s.deployment {
+                        if let Some(o) = &mut s.cl.deployment {
                             o.ask = Some(Ask::Redeploy);
                         }
                     }
                     "confirm" => s.change_deployment(),
                     "scale-down" | "scale-up" => {
-                        if let Some(o) = &mut s.deployment {
+                        if let Some(o) = &mut s.cl.deployment {
                             let now = o.target.or(o.read.as_ref().ok().map(|d| d.replicas)).unwrap_or(0);
                             o.target = Some(if id == "scale-up" { (now + 1).min(100) } else { now.saturating_sub(1) });
                         }
                     }
                     "scale-reset" => {
-                        if let Some(o) = &mut s.deployment {
+                        if let Some(o) = &mut s.cl.deployment {
                             o.target = None;
                         }
                     }
                     "scale-apply" => {
-                        if let Some(o) = &mut s.deployment {
+                        if let Some(o) = &mut s.cl.deployment {
                             o.ask = o.target.map(Ask::Scale);
                         }
                     }
                     // A tick toggles one deployment; the heading's, all or none.
-                    "resources-check" if workload(&s.section).is_some() => {
-                        let all: Vec<String> = s.listing.as_ref().and_then(|l| l.as_ref().ok()).map(|t| t.rows.iter().map(|r| r.id.clone()).collect()).unwrap_or_default();
+                    "resources-check" if workload(&s.cl.section).is_some() => {
+                        let all: Vec<String> = s.cl.listing.as_ref().and_then(|l| l.as_ref().ok()).map(|t| t.rows.iter().map(|r| r.id.clone()).collect()).unwrap_or_default();
                         if value.is_empty() {
-                            s.checked = if s.checked.len() == all.len() { Vec::new() } else { all };
-                        } else if let Some(at) = s.checked.iter().position(|c| *c == value) {
-                            s.checked.remove(at);
+                            s.cl.checked = if s.cl.checked.len() == all.len() { Vec::new() } else { all };
+                        } else if let Some(at) = s.cl.checked.iter().position(|c| *c == value) {
+                            s.cl.checked.remove(at);
                         } else if all.contains(&value) {
-                            s.checked.push(value);
+                            s.cl.checked.push(value);
                         }
-                        s.ask_checked = false;
+                        s.cl.ask_checked = false;
                     }
-                    "redeploy-checked" => s.ask_checked = !s.checked.is_empty(),
-                    "cancel-checked" => s.ask_checked = false,
+                    "redeploy-checked" => s.cl.ask_checked = !s.cl.checked.is_empty(),
+                    "cancel-checked" => s.cl.ask_checked = false,
                     "clear-checked" => {
-                        s.checked.clear();
-                        s.ask_checked = false;
+                        s.cl.checked.clear();
+                        s.cl.ask_checked = false;
                     }
-                    "confirm-checked" if s.ask_checked => s.redeploy_checked(),
+                    "confirm-checked" if s.cl.ask_checked => s.redeploy_checked(),
                     "cancel-ask" => {
-                        if let Some(o) = &mut s.deployment {
+                        if let Some(o) = &mut s.cl.deployment {
                             o.ask = None;
                         }
                     }
@@ -1649,7 +1824,7 @@ mod extension {
                             t.live = !t.live;
                         }
                     }
-                    "tick" if s.section == LOGS && s.tab().is_some_and(|t| t.live) => s.follow(),
+                    "tick" if s.cl.section == LOGS && s.tab().is_some_and(|t| t.live) => s.follow(),
                     _ => {}
                 }
             })
