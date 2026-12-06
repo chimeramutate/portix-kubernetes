@@ -371,17 +371,13 @@ mod extension {
     /// overview, the open deployment or the open log; none when all read fine.
     fn error_of(c: &Cluster) -> Option<String> {
         let step = c.steps.as_ref().and_then(|s| s.iter().find(|s| s.state == StepState::Failed)).map(|s| s.detail.clone());
-        let listing = match &c.listing {
-            Some(Err(e)) => Some(e.clone()),
-            _ => None,
-        };
-        let overview = c.overview.as_ref().and_then(|(cards, warnings)| cards.iter().find(|k| k.badge.is_empty()).map(|k| k.subtitle.clone()).or_else(|| warnings.as_ref().err().cloned()));
         let deployment = c.deployment.as_ref().and_then(|d| d.read.as_ref().err().cloned());
-        let log = match c.tabs.get(c.active).and_then(|t| t.logs.as_ref()) {
-            Some(Err(e)) => Some(e.clone()),
-            _ => None,
+        let screen = match c.section.as_str() {
+            LOGS => c.tabs.get(c.active).and_then(|t| t.logs.as_ref()).and_then(|l| l.as_ref().err().cloned()),
+            OVERVIEW => c.overview.as_ref().and_then(|(cards, warnings)| cards.iter().find(|k| k.badge.is_empty()).map(|k| k.subtitle.clone()).or_else(|| warnings.as_ref().err().cloned())),
+            _ => c.listing.as_ref().and_then(|l| l.as_ref().err().cloned()),
         };
-        step.or(listing).or(overview).or(deployment).or(log)
+        step.or(deployment).or(screen)
     }
 
     fn step(label: &str, done: Result<String, String>) -> Step {
@@ -406,6 +402,25 @@ mod extension {
 
         fn context(&self) -> String {
             self.cl.context.clone().unwrap_or_default()
+        }
+
+        /// How the server was reached, as its connect step says.
+        fn reached(&self, t: &Target) -> String {
+            match t {
+                Target::Server { .. } => "Connected over SSH".to_owned(),
+                Target::Local => "This computer".to_owned(),
+                Target::Saved(_) => self.saved_profile().map_or("Saved", |p| p.kind.label()).to_owned(),
+            }
+        }
+
+        /// A cluster that stopped answering shows its connect steps, the
+        /// screen it was on kept behind them for Try again.
+        fn check_reach(&mut self) {
+            self.cl.steps = None;
+            let Some(t) = self.cl.target.clone() else { return };
+            if let Some(e) = error_of(&self.cl).filter(|e| sources::out_of_reach(e)) {
+                self.cl.steps = Some(vec![step("Server", Ok(self.reached(&t))), step("kubectl", Ok("Ran".to_owned())), step("Cluster", Err(e))]);
+            }
         }
 
         fn saved_profile(&self) -> Option<&Profile> {
@@ -478,6 +493,7 @@ mod extension {
                 Some(cl) if !cl.contexts.is_empty() => {
                     self.cl = cl;
                     self.on = Some(tile.id);
+                    self.cl.steps = None;
                     // A log section loads its open tab, whose lines were let go.
                     self.show_section();
                 }
@@ -593,9 +609,8 @@ mod extension {
             };
 
             let server = match &target {
-                Target::Server { id, .. } => ssh::run(id, "echo", &["portix-connected".to_owned()]).map(|_| "Connected over SSH".to_owned()),
-                Target::Local => Ok("This computer".to_owned()),
-                Target::Saved(_) => Ok(self.saved_profile().map_or("Saved", |p| p.kind.label()).to_owned()),
+                Target::Server { id, .. } => ssh::run(id, "echo", &["portix-connected".to_owned()]).map(|_| self.reached(&target)),
+                _ => Ok(self.reached(&target)),
             };
             let ok = server.is_ok();
             done.push(step("Server", server));
@@ -630,7 +645,10 @@ mod extension {
             // The namespaces answer for the cluster and are needed next anyway;
             // a user who may not list them is asked the version instead.
             let mut namespaces = Vec::new();
-            let cluster = match contexts.first() {
+            // The context asked for answers for the cluster; else the first.
+            let pick = want.and_then(|w| contexts.iter().find(|c| c.name == w)).or(contexts.first());
+            let chosen = pick.map(|c| c.name.clone());
+            let cluster = match pick {
                 None => Err(error.unwrap_or_else(|| "kubectl has no contexts here.".into())),
                 Some(c) => match kubectl(&c.source, &["--context", &c.name, "get", "namespaces", "-o", "json", "--request-timeout=10s"]).and_then(|b| pods::parse_namespaces(&b)) {
                     Ok(ns) => {
@@ -648,13 +666,7 @@ mod extension {
             }
 
             self.cl.contexts = contexts;
-            let first = self.cl.contexts.first().map(|c| c.name.clone());
-            let wanted = want.filter(|w| self.cl.contexts.iter().any(|c| c.name == *w)).map(str::to_owned);
-            // The namespaces read were the first context's.
-            if wanted.is_some() && wanted != first {
-                namespaces.clear();
-            }
-            self.cl.context = wanted.or(first);
+            self.cl.context = chosen;
             self.cl.namespaces = namespaces;
             self.open_context();
             self.adopt();
@@ -752,6 +764,7 @@ mod extension {
         /// The open section again, from the cluster; kept when it listed fine.
         fn load_section(&mut self) {
             self.fetch_section();
+            self.check_reach();
             let ok = match self.cl.section.as_str() {
                 LOGS => false,
                 OVERVIEW => self.cl.overview.as_ref().is_some_and(|(cards, _)| cards.iter().all(|c| !c.badge.is_empty())),
@@ -1087,6 +1100,7 @@ mod extension {
                 t.logs = loaded;
                 t.full = None;
             }
+            self.check_reach();
         }
 
         /// A live log's tick: the lines since the newest one shown.
@@ -1220,7 +1234,10 @@ mod extension {
 
         /// A connection that failed: how far it got, and what to do.
         fn failed(&self, steps: &[Step]) -> Node {
-            let name = self.cl.target.as_ref().map(Target::name).unwrap_or_default();
+            let mut name = self.cl.target.as_ref().map(Target::name).unwrap_or_default();
+            if let Some(c) = &self.cl.context {
+                name = format!("{name} · {c}");
+            }
             let mut parts = Vec::new();
             self.notice(&mut parts);
             parts.push(Node::text(format!("Connecting to {name}"), TextStyle::Title));
@@ -1685,6 +1702,12 @@ mod extension {
                         None => s.list(),
                     },
                     "back" => s.list(),
+                    "retry" if !s.cl.contexts.is_empty() => {
+                        s.load_section();
+                        if s.cl.section == LOGS {
+                            s.load_logs();
+                        }
+                    }
                     "retry" => {
                         if let Some(t) = s.cl.target.clone() {
                             let want = s.cl.context.clone();
