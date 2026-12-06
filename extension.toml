@@ -1,9 +1,9 @@
 id = "kubernetes"
 name = "Kubernetes"
-version = "0.1.8"
+version = "0.1.9"
 schema_version = 1
 # Its log view uses the time range and folded lines of Portix 0.1.2.
-min_portix = "0.1.5"
+min_portix = "0.1.7"
 authors = ["Portix"]
 description = "Browse your clusters: nodes, workloads, network, config, storage, events, and pod logs. From your kubeconfig, kubeconfig files, the SSH servers you allow in their Portix profile, or a Rancher login. It reads your clusters, and changes only what you confirm: redeploying a deployment or statefulset, or changing its number of pods."
 repository = "https://github.com/chimeramutate/portix-kubernetes"
