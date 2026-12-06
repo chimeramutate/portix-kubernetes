@@ -105,8 +105,9 @@ pub fn after_remove(tiles: &[Tile], removed_at: usize) -> Option<String> {
     tiles.get(removed_at).or_else(|| tiles.last()).map(|t| t.id.clone())
 }
 
-pub fn items(tiles: &[Tile]) -> Vec<HotbarItem> {
-    tiles.iter().map(|t| HotbarItem { id: t.id.clone(), short: short(&t.title), color: color(&t.id), title: t.title.clone() }).collect()
+/// The tiles as the hotbar shows them; `alert` says what failed last in a cluster.
+pub fn items(tiles: &[Tile], alert: impl Fn(&str) -> Option<String>) -> Vec<HotbarItem> {
+    tiles.iter().map(|t| HotbarItem { id: t.id.clone(), short: short(&t.title), color: color(&t.id), title: t.title.clone(), alert: alert(&t.id).unwrap_or_default() }).collect()
 }
 
 #[cfg(test)]
@@ -188,7 +189,8 @@ mod tests {
 
     #[test]
     fn items_carry_short_color_and_title() {
-        let i = items(&[tile("local/kind-dev")]);
-        assert_eq!((i[0].short.as_str(), i[0].title.as_str(), i[0].color), ("KD", "kind-dev", color("local/kind-dev")));
+        let i = items(&[tile("local/kind-dev"), tile("local/prod")], |id| if id == "local/prod" { Some("connection refused".into()) } else { None });
+        assert_eq!((i[0].short.as_str(), i[0].title.as_str(), i[0].color, i[0].alert.as_str()), ("KD", "kind-dev", color("local/kind-dev"), ""));
+        assert_eq!(i[1].alert, "connection refused");
     }
 }

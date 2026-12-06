@@ -224,6 +224,8 @@ mod extension {
     /// One cluster: where it runs, what is open in it, and what was read.
     #[derive(Default)]
     struct Cluster {
+        /// What failed on its screen when it went out of sight: its tile's red dot.
+        alert: Option<String>,
         /// What is open; none is the server list.
         target: Option<Target>,
         /// The connect steps, while the connection failed.
@@ -349,6 +351,7 @@ mod extension {
     /// was read: the lines and tables go, all but a moment's worth of the
     /// sections seen, so coming back reads them anew.
     fn freeze(mut c: Cluster) -> Cluster {
+        c.alert = error_of(&c);
         let t = now();
         c.listing = None;
         c.overview = None;
@@ -362,6 +365,23 @@ mod extension {
         c.seen.retain(|_, s| t - s.at < FRESH);
         c.pods_seen.retain(|_, (at, _)| t - *at < FRESH);
         c
+    }
+
+    /// What failed on a cluster's screen: a connect step, the section, the
+    /// overview, the open deployment or the open log; none when all read fine.
+    fn error_of(c: &Cluster) -> Option<String> {
+        let step = c.steps.as_ref().and_then(|s| s.iter().find(|s| s.state == StepState::Failed)).map(|s| s.detail.clone());
+        let listing = match &c.listing {
+            Some(Err(e)) => Some(e.clone()),
+            _ => None,
+        };
+        let overview = c.overview.as_ref().and_then(|(cards, warnings)| cards.iter().find(|k| k.badge.is_empty()).map(|k| k.subtitle.clone()).or_else(|| warnings.as_ref().err().cloned()));
+        let deployment = c.deployment.as_ref().and_then(|d| d.read.as_ref().err().cloned());
+        let log = match c.tabs.get(c.active).and_then(|t| t.logs.as_ref()) {
+            Some(Err(e)) => Some(e.clone()),
+            _ => None,
+        };
+        step.or(listing).or(overview).or(deployment).or(log)
     }
 
     fn step(label: &str, done: Result<String, String>) -> Step {
@@ -532,6 +552,18 @@ mod extension {
         /// As [`connect`](Self::connect), opening context `want` when the
         /// server has it, else its current one.
         fn connect_to(&mut self, target: Target, want: Option<&str>) {
+            let id = want.map(|w| hotbar::cluster_id(&target_key(&target), w));
+            self.dial(target, want);
+            // A hotbar cluster that failed to connect is still that tile, red dot and all.
+            if self.cl.steps.is_some() {
+                if let Some(id) = id.filter(|id| self.tiles.iter().any(|t| &t.id == id)) {
+                    self.parked.remove(&id);
+                    self.on = Some(id);
+                }
+            }
+        }
+
+        fn dial(&mut self, target: Target, want: Option<&str>) {
             self.park();
             self.form = None;
             self.cl.target = Some(target.clone());
@@ -1567,7 +1599,8 @@ mod extension {
             if self.tiles.is_empty() {
                 return screen;
             }
-            Node::Hotbar { id: "clusters".into(), items: hotbar::items(&self.tiles), selected: self.on.clone(), add: true, main: Box::new(screen) }
+            let alert = |id: &str| if self.on.as_deref() == Some(id) { error_of(&self.cl) } else { self.parked.get(id).and_then(|c| c.alert.clone()) };
+            Node::Hotbar { id: "clusters".into(), items: hotbar::items(&self.tiles, alert), selected: self.on.clone(), add: true, main: Box::new(screen) }
         }
     }
 
