@@ -321,7 +321,7 @@ mod extension {
         full: Option<usize>,
         /// How far back the range reaches, in seconds since 1970; none when it has no start.
         start: Option<i64>,
-        /// Older lines may still be there: "Load older lines" is offered.
+        /// Older lines may still be there: scrolling up to the first line asks for them.
         more: bool,
     }
 
@@ -1528,7 +1528,7 @@ mod extension {
                 "conditions" if d.conditions.is_empty() => parts.push(hint("The cluster reports no conditions yet.")),
                 "conditions" => parts.push(copy_table("conditions", &["Type", "Status", "Reason", "Message"], d.condition_rows())),
                 "yaml" => match &open.yaml {
-                    Some(Ok(yaml)) => parts.push(Node::Log { text: yaml.clone(), lines: Vec::new(), columns: Vec::new(), follow: None }),
+                    Some(Ok(yaml)) => parts.push(Node::Log { text: yaml.clone(), lines: Vec::new(), columns: Vec::new(), follow: None, older: None }),
                     Some(Err(e)) => parts.push(Node::text(e.clone(), TextStyle::Error)),
                     None => {}
                 },
@@ -1631,15 +1631,13 @@ mod extension {
             let shown = tab.logs.as_ref().and_then(|l| l.as_ref().ok()).map_or(0, Vec::len);
             if range && shown >= logs::KEEP && logs::range_end(tab.to.as_deref(), now()).is_some() {
                 parts.push(Node::text(format!("Showing the first {} lines from the start. Pick a later start to see more.", logs::KEEP), TextStyle::Muted));
-            } else if tab.more && shown < logs::KEEP {
-                parts.push(Node::row(vec![Node::Button { id: "older".into(), label: "Load older lines".into(), primary: false }]));
             } else if shown >= logs::KEEP {
                 parts.push(Node::text(format!("Showing the newest {} lines. Pick an absolute range for earlier ones.", logs::KEEP), TextStyle::Muted));
             }
             parts.push(match &tab.logs {
                 None => Node::text("Pick a time range.", TextStyle::Muted),
                 Some(Ok(lines)) if lines.is_empty() && !tab.live => Node::Empty { title: "No log lines".into(), text: "Nothing was written in this time. Pick a longer time, or turn Live on to wait for new lines.".into() },
-                Some(Ok(lines)) => Node::Log { text: String::new(), lines: logs::shown(lines, tab.first, tab.full), columns: ["Timestamp", "Status", "Pod", "Message"].map(String::from).to_vec(), follow: tab.live.then(|| "tick".into()) },
+                Some(Ok(lines)) => Node::Log { text: String::new(), lines: logs::shown(lines, tab.first, tab.full), columns: ["Timestamp", "Status", "Pod", "Message"].map(String::from).to_vec(), follow: tab.live.then(|| "tick".into()), older: (tab.more && shown < logs::KEEP).then(|| "older".into()) },
                 Some(Err(e)) => Node::text(e.clone(), TextStyle::Error),
             });
         }
