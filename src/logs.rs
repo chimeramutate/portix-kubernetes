@@ -119,28 +119,37 @@ fn time_of(line: &str) -> Option<&str> {
     line.split_once(' ').map(|(t, _)| t).filter(|t| is_stamp(t))
 }
 
+/// The moment a kubectl time stands for: seconds since 1970 and the
+/// nanoseconds, so times in different offsets, or with more or fewer
+/// fractional digits, compare as the moments they are.
+fn instant(t: &str) -> Option<(i64, u32)> {
+    let secs = utc_secs(t)?;
+    let digits: String = t.get(20..).filter(|_| t.as_bytes().get(19) == Some(&b'.')).unwrap_or_default().chars().take_while(char::is_ascii_digit).take(9).collect();
+    Some((secs, format!("{digits:0<9}").parse().unwrap_or(0)))
+}
+
 /// Several logs as one, in time order, only the newest [`LINES`]: more are
 /// never shown, so with many pods of long lines nothing more is copied.
 /// With a range's end (seconds since 1970), the lines up to it, the oldest
 /// [`LINES`]: a range is read forward from its start.
 /// A line without a time stays after the one before it.
 pub fn pick(texts: &[&str], until: Option<i64>) -> String {
-    let mut lines: Vec<(&str, &str)> = Vec::new();
+    let mut lines: Vec<(Option<(i64, u32)>, &str)> = Vec::new();
     for text in texts {
-        let mut last = "";
+        let mut last = None;
         for l in text.lines() {
             if let Some(t) = time_of(l) {
-                last = t;
+                last = instant(t);
             }
             lines.push((last, l));
         }
     }
-    lines.sort_by(|a, b| a.0.cmp(b.0));
+    lines.sort_by_key(|(at, _)| *at);
     let Some(until) = until else {
         let skip = lines.len().saturating_sub(LINES);
         return lines[skip..].iter().map(|(_, l)| format!("{l}\n")).collect();
     };
-    lines.iter().filter(|(t, _)| utc_secs(t).is_none_or(|s| s <= until)).take(LINES).map(|(_, l)| format!("{l}\n")).collect()
+    lines.iter().filter(|(at, _)| at.is_none_or(|(s, _)| s <= until)).take(LINES).map(|(_, l)| format!("{l}\n")).collect()
 }
 
 /// The newest line's time: where a live log asks from next.
@@ -153,10 +162,10 @@ pub fn last_time(lines: &[String]) -> Option<&str> {
 /// already there. Only the newest [`LINES`] are kept; returns how many old
 /// ones went.
 pub fn merge(lines: &mut Vec<String>, new: &str) -> usize {
-    let last = last_time(lines).map(str::to_owned);
+    let last = last_time(lines).and_then(instant);
     for line in new.lines() {
-        let repeat = match (&last, time_of(line)) {
-            (Some(last), Some(t)) => t < last.as_str() || (t == last.as_str() && lines.iter().rev().take_while(|l| time_of(l) == Some(t)).any(|l| l == line)),
+        let repeat = match (last, time_of(line).and_then(instant)) {
+            (Some(last), Some(at)) => at < last || (at == last && lines.iter().rev().take_while(|l| time_of(l).and_then(instant) == Some(at)).any(|l| l == line)),
             _ => false,
         };
         if !repeat {
@@ -412,6 +421,23 @@ mod tests {
         let kept = pick(&[&many], None);
         assert_eq!(kept.lines().count(), LINES);
         assert!(kept.ends_with(&format!("n{}\n", LINES + 49)), "the newest stay");
+    }
+
+    #[test]
+    fn lines_sort_by_the_moment_whatever_the_offset() {
+        // Nodes in UTC and in +07:00: 12:30Z is 19:30 at +07:00, between these two.
+        let utc = "2026-12-06T12:30:00Z u\n";
+        let wib = "2026-12-06T19:10:00+07:00 w1\n2026-12-06T19:50:00+07:00 w2\n";
+        assert_eq!(pick(&[utc, wib], None), "2026-12-06T19:10:00+07:00 w1\n2026-12-06T12:30:00Z u\n2026-12-06T19:50:00+07:00 w2\n");
+        // A whole second comes before its fractions.
+        assert_eq!(pick(&["2026-12-06T12:00:00.5Z b\n", "2026-12-06T12:00:00Z a\n"], None), "2026-12-06T12:00:00Z a\n2026-12-06T12:00:00.5Z b\n");
+    }
+
+    #[test]
+    fn live_lines_in_another_offset_are_not_taken_for_old_ones() {
+        let mut lines: Vec<String> = vec!["2026-12-06T19:50:00+07:00 w".into()];
+        merge(&mut lines, "2026-12-06T12:30:00Z old\n2026-12-06T12:55:00Z new\n");
+        assert_eq!(lines.iter().map(|l| l.rsplit(' ').next().unwrap()).collect::<Vec<_>>(), ["w", "new"]);
     }
 
     #[test]
