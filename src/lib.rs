@@ -221,6 +221,17 @@ mod extension {
         cl: Cluster,
     }
 
+    /// A connection being made: the context asked for and the steps done.
+    #[derive(Default)]
+    struct Dialing {
+        want: Option<String>,
+        done: Vec<Step>,
+        contexts: Vec<Context>,
+        error: Option<String>,
+    }
+
+    const DIAL: [(&str, &str); 3] = [("Server", "Connecting…"), ("kubectl", "Looking for kubectl…"), ("Cluster", "Asking the cluster…")];
+
     /// One cluster: where it runs, what is open in it, and what was read.
     #[derive(Default)]
     struct Cluster {
@@ -230,6 +241,8 @@ mod extension {
         target: Option<Target>,
         /// The connect steps, while the connection failed.
         steps: Option<Vec<Step>>,
+        /// A connection being made, a step at a time.
+        dialing: Option<Dialing>,
         contexts: Vec<Context>,
         context: Option<String>,
         namespaces: Vec<String>,
@@ -508,13 +521,11 @@ mod extension {
             if self.parked.get(&id).is_some_and(|c| !c.contexts.is_empty()) {
                 return self.open_cluster(&id);
             }
-            let contexts = self.cl.contexts.clone();
-            self.park();
-            self.cl.target = Some(t);
-            self.cl.contexts = contexts;
-            self.cl.context = Some(ctx);
-            self.open_context();
-            self.adopt();
+            // Same server and kubectl: only the cluster is asked.
+            let contexts = std::mem::take(&mut self.cl.contexts);
+            let done = vec![step("Server", Ok(self.reached(&t))), step("kubectl", Ok("Ran".to_owned()))];
+            self.connect_to(t, Some(&ctx));
+            self.cl.dialing = Some(Dialing { want: Some(ctx), done, contexts, error: None });
         }
 
         fn remove_tile(&mut self, id: &str) {
@@ -562,38 +573,21 @@ mod extension {
         }
 
         /// As [`connect`](Self::connect), opening context `want` when the
-        /// server has it, else its current one.
+        /// server has it, else its current one. The steps show as they go:
+        /// each is the next event the steps screen sends.
         fn connect_to(&mut self, target: Target, want: Option<&str>) {
-            let id = want.map(|w| hotbar::cluster_id(&target_key(&target), w));
-            self.dial(target, want);
-            // A hotbar cluster that failed to connect is still that tile, red dot and all.
-            if self.cl.steps.is_some() {
-                if let Some(id) = id.filter(|id| self.tiles.iter().any(|t| &t.id == id)) {
-                    self.parked.remove(&id);
-                    self.on = Some(id);
-                }
-            }
-        }
-
-        fn dial(&mut self, target: Target, want: Option<&str>) {
             self.park();
             self.form = None;
-            self.cl.target = Some(target.clone());
-            self.cl.steps = None;
-            self.cl.contexts.clear();
+            self.cl.target = Some(target);
             // Kept while connecting, so Try again asks for the same context.
             self.cl.context = want.map(str::to_owned);
-            self.cl.namespaces.clear();
-            self.cl.listing = None;
-            self.cl.overview = None;
+            self.cl.dialing = Some(Dialing { want: want.map(str::to_owned), ..Dialing::default() });
+        }
 
-            let labels = ["Server", "kubectl", "Cluster"];
-            let fail = |s: &mut State, mut done: Vec<Step>| {
-                done.extend(labels[done.len()..].iter().map(|l| waiting(l)));
-                s.cl.steps = Some(done);
-            };
-            let mut done = Vec::new();
-
+        /// The next connect step: the server, then kubectl, then the
+        /// cluster. All done opens it; a failed step stays on screen.
+        fn dial(&mut self) {
+            let (Some(target), Some(mut d)) = (self.cl.target.clone(), self.cl.dialing.take()) else { return };
             let (sources, client) = match &target {
                 Target::Local => (vec![Source::Default], Source::Default),
                 Target::Server { id, .. } => (vec![Source::Server(id.clone())], Source::Server(id.clone())),
@@ -603,69 +597,99 @@ mod extension {
                     None => return self.list(),
                 },
             };
-
-            let server = match &target {
-                Target::Server { id, .. } => ssh::run(id, "echo", &["portix-connected".to_owned()]).map(|_| self.reached(&target)),
-                _ => Ok(self.reached(&target)),
-            };
-            let ok = server.is_ok();
-            done.push(step("Server", server));
-            if !ok {
-                return fail(self, done);
-            }
-
-            // kubectl's version and every kubeconfig's contexts, asked all at once.
-            let strs = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-            let mut calls = vec![(client, strs(&["version", "--client", "-o", "json"]))];
-            for source in &sources {
-                calls.push((source.clone(), strs(&["config", "current-context"])));
-                calls.push((source.clone(), strs(&["config", "get-contexts", "-o", "name"])));
-            }
-            let mut answers = kubectl_each(calls).into_iter();
-            let client = answers.next().unwrap_or_else(|| Err("kubectl gave no answer.".into())).map(|j| sources::version_of(&j, "clientVersion").map_or("Found".to_owned(), |v| format!("kubectl {v}")));
-            let ok = client.is_ok();
-            done.push(step("kubectl", client.map_err(|e| format!("kubectl did not run: {e}"))));
-            if !ok {
-                return fail(self, done);
-            }
-
-            let mut contexts = Vec::new();
-            let mut error = None;
-            for source in &sources {
-                let (current, names) = (answers.next().unwrap_or(Ok(String::new())), answers.next().unwrap_or_else(|| Err("kubectl gave no answer.".into())));
-                match contexts_from(source, current, names) {
-                    Ok(c) => contexts.extend(c),
-                    Err(e) => error = Some(e),
-                }
-            }
-            // The namespaces answer for the cluster and are needed next anyway;
-            // a user who may not list them is asked the version instead.
+            let label = DIAL[d.done.len().min(2)].0;
             let mut namespaces = Vec::new();
-            // The context asked for answers for the cluster; else the first.
-            let pick = want.and_then(|w| contexts.iter().find(|c| c.name == w)).or(contexts.first());
-            let chosen = pick.map(|c| c.name.clone());
-            let cluster = match pick {
-                None => Err(error.unwrap_or_else(|| "kubectl has no contexts here.".into())),
-                Some(c) => match kubectl(&c.source, &["--context", &c.name, "get", "namespaces", "-o", "json", "--request-timeout=10s"]).and_then(|b| pods::parse_namespaces(&b)) {
-                    Ok(ns) => {
-                        namespaces = ns;
-                        Ok(format!("{} · {} namespaces", c.name, namespaces.len()))
-                    }
-                    Err(_) => kubectl(&c.source, &["--context", &c.name, "version", "-o", "json", "--request-timeout=10s"])
-                        .map(|j| format!("{} · {}", c.name, sources::version_of(&j, "serverVersion").unwrap_or_else(|| "answered".into()))),
+            let mut chosen = None;
+            let result = match d.done.len() {
+                0 => match &target {
+                    Target::Server { id, .. } => ssh::run(id, "echo", &["portix-connected".to_owned()]).map(|_| self.reached(&target)),
+                    _ => Ok(self.reached(&target)),
                 },
+                1 => {
+                    // kubectl's version and every kubeconfig's contexts, asked all at once.
+                    let strs = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+                    let mut calls = vec![(client, strs(&["version", "--client", "-o", "json"]))];
+                    for source in &sources {
+                        calls.push((source.clone(), strs(&["config", "current-context"])));
+                        calls.push((source.clone(), strs(&["config", "get-contexts", "-o", "name"])));
+                    }
+                    let mut answers = kubectl_each(calls).into_iter();
+                    let client = answers.next().unwrap_or_else(|| Err("kubectl gave no answer.".into())).map(|j| sources::version_of(&j, "clientVersion").map_or("Found".to_owned(), |v| format!("kubectl {v}")));
+                    for source in &sources {
+                        let (current, names) = (answers.next().unwrap_or(Ok(String::new())), answers.next().unwrap_or_else(|| Err("kubectl gave no answer.".into())));
+                        match contexts_from(source, current, names) {
+                            Ok(c) => d.contexts.extend(c),
+                            Err(e) => d.error = Some(e),
+                        }
+                    }
+                    client.map_err(|e| format!("kubectl did not run: {e}"))
+                }
+                _ => {
+                    // The namespaces answer for the cluster and are needed next anyway;
+                    // a user who may not list them is asked the version instead.
+                    // The context asked for answers for the cluster; else the first.
+                    let pick = d.want.as_deref().and_then(|w| d.contexts.iter().find(|c| c.name == w)).or(d.contexts.first());
+                    chosen = pick.map(|c| c.name.clone());
+                    match pick {
+                        None => Err(d.error.take().unwrap_or_else(|| "kubectl has no contexts here.".into())),
+                        Some(c) => match kubectl(&c.source, &["--context", &c.name, "get", "namespaces", "-o", "json", "--request-timeout=10s"]).and_then(|b| pods::parse_namespaces(&b)) {
+                            Ok(ns) => {
+                                namespaces = ns;
+                                Ok(format!("{} · {} namespaces", c.name, namespaces.len()))
+                            }
+                            Err(_) => kubectl(&c.source, &["--context", &c.name, "version", "-o", "json", "--request-timeout=10s"])
+                                .map(|j| format!("{} · {}", c.name, sources::version_of(&j, "serverVersion").unwrap_or_else(|| "answered".into()))),
+                        },
+                    }
+                }
             };
-            let ok = cluster.is_ok();
-            done.push(step("Cluster", cluster));
+            let ok = result.is_ok();
+            d.done.push(step(label, result));
             if !ok {
-                return fail(self, done);
+                let at_cluster = d.done.len() == DIAL.len();
+                let mut steps = d.done;
+                steps.extend(DIAL[steps.len()..].iter().map(|(l, _)| waiting(l)));
+                self.cl.steps = Some(steps);
+                // A context that failed is a tile all the same, red dot and all;
+                // one on the server list only after its server answered.
+                if at_cluster && d.want.is_some() {
+                    self.adopt();
+                } else if let Some(id) = d.want.as_deref().map(|w| hotbar::cluster_id(&target_key(&target), w)).filter(|id| self.tiles.iter().any(|t| &t.id == id)) {
+                    self.parked.remove(&id);
+                    self.on = Some(id);
+                }
+                return;
             }
-
-            self.cl.contexts = contexts;
+            if d.done.len() < DIAL.len() {
+                self.cl.dialing = Some(d);
+                return;
+            }
+            self.cl.contexts = d.contexts;
             self.cl.context = chosen;
             self.cl.namespaces = namespaces;
             self.open_context();
             self.adopt();
+        }
+
+        /// The server and, once known, the context being connected to.
+        fn dialing_name(&self) -> String {
+            let name = self.cl.target.as_ref().map(Target::name).unwrap_or_default();
+            match &self.cl.context {
+                Some(c) => format!("{name} · {c}"),
+                None => name,
+            }
+        }
+
+        /// A connection being made: the steps so far, the next one running.
+        fn connecting(&self, d: &Dialing) -> Node {
+            let mut steps = d.done.clone();
+            steps.extend(DIAL[steps.len()..].iter().enumerate().map(|(i, (l, doing))| Step { detail: if i == 0 { (*doing).to_owned() } else { String::new() }, ..waiting(l) }));
+            let mut parts = Vec::new();
+            self.notice(&mut parts);
+            parts.push(Node::text(format!("Connecting to {}", self.dialing_name()), TextStyle::Title));
+            parts.push(Node::Steps { steps, next: Some("dial".into()) });
+            parts.push(Node::row(vec![Node::Button { id: "back".into(), label: "Back to servers".into(), primary: false }]));
+            Node::column(parts)
         }
 
         /// A context opens on its overview, every namespace at once.
@@ -1274,14 +1298,11 @@ mod extension {
 
         /// A connection that failed: how far it got, and what to do.
         fn failed(&self, steps: &[Step]) -> Node {
-            let mut name = self.cl.target.as_ref().map(Target::name).unwrap_or_default();
-            if let Some(c) = &self.cl.context {
-                name = format!("{name} · {c}");
-            }
+            let name = self.dialing_name();
             let mut parts = Vec::new();
             self.notice(&mut parts);
             parts.push(Node::text(format!("Connecting to {name}"), TextStyle::Title));
-            parts.push(Node::Steps { steps: steps.to_vec() });
+            parts.push(Node::Steps { steps: steps.to_vec(), next: None });
             let why = steps.iter().find(|s| s.state == StepState::Failed).map(|s| s.detail.clone()).unwrap_or_default();
             if self.saved_profile().is_some_and(|p| p.kind == Kind::Rancher) && sources::expired(&why) {
                 parts.push(Node::Empty { title: "The Rancher login has expired".into(), text: "Type the password again to get a new token.".into() });
@@ -1646,6 +1667,8 @@ mod extension {
         fn view(&self) -> Node {
             let screen = if self.cl.target.is_none() {
                 self.pick()
+            } else if let Some(d) = &self.cl.dialing {
+                self.connecting(d)
             } else if let Some(steps) = &self.cl.steps {
                 self.failed(steps)
             } else {
@@ -1731,7 +1754,7 @@ mod extension {
         fn event(_view: String, id: String, value: String) {
             STATE.with_borrow_mut(|s| {
                 // A notice is about the last thing done; the next action clears it.
-                if id != "tick" {
+                if id != "tick" && id != "dial" {
                     s.notice = None;
                 }
                 match id.as_str() {
@@ -1740,6 +1763,7 @@ mod extension {
                         None => s.list(),
                     },
                     "back" => s.list(),
+                    "dial" => s.dial(),
                     "retry" if !s.cl.contexts.is_empty() => {
                         s.load_section();
                         if s.cl.section == LOGS {
