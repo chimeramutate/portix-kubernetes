@@ -434,9 +434,6 @@ mod extension {
         /// open stays in the hotbar. Clusters whose server or connection is
         /// gone leave it.
         fn list(&mut self) {
-            if !self.loaded {
-                self.tiles = hotbar::parse(&storage::get(hotbar::KEY).unwrap_or_default());
-            }
             self.loaded = true;
             self.park();
             self.servers = ssh::profiles().into_iter().map(|p| (p.id, p.name, p.group)).collect();
@@ -449,13 +446,6 @@ mod extension {
             if self.tiles.len() != before {
                 let tiles = &self.tiles;
                 self.parked.retain(|id, _| tiles.iter().any(|t| &t.id == id));
-                self.store_tiles();
-            }
-        }
-
-        fn store_tiles(&mut self) {
-            if let Err(e) = storage::set(hotbar::KEY, &hotbar::store(&self.tiles)) {
-                self.notice = Some(format!("Could not save the hotbar: {e}"));
             }
         }
 
@@ -475,7 +465,6 @@ mod extension {
             self.parked.remove(&tile.id);
             if !self.tiles.iter().any(|x| x.id == tile.id) {
                 self.tiles.push(tile.clone());
-                self.store_tiles();
             }
             self.on = Some(tile.id);
         }
@@ -524,7 +513,6 @@ mod extension {
             let Some(at) = self.tiles.iter().position(|t| t.id == id) else { return };
             self.tiles.remove(at);
             self.parked.remove(id);
-            self.store_tiles();
             if self.on.as_deref() == Some(id) {
                 self.on = None;
                 self.cl = Cluster::default();
@@ -1746,10 +1734,7 @@ mod extension {
                     "clusters" => match hotbar::event(&value) {
                         Some(hotbar::Event::Open(id)) => s.open_cluster(&id),
                         Some(hotbar::Event::Remove(id)) => s.remove_tile(&id),
-                        Some(hotbar::Event::Move(id, to)) => {
-                            hotbar::moved(&mut s.tiles, &id, to);
-                            s.store_tiles();
-                        }
+                        Some(hotbar::Event::Move(id, to)) => hotbar::moved(&mut s.tiles, &id, to),
                         Some(hotbar::Event::Add) => s.list(),
                         None => {}
                     },

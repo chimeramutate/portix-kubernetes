@@ -1,19 +1,15 @@
-//! The hotbar: the clusters the user opened, as tiles at the left, kept in
-//! storage in the order the user left them.
+//! The hotbar: the clusters the user opened while Portix runs, as tiles at
+//! the left in the order the user left them; closing Portix closes them.
 
 
 use portix_extension::ui::HotbarItem;
-use serde::{Deserialize, Serialize};
-
-/// Where the tiles are stored.
-pub const KEY: &str = "hotbar";
 
 /// Tile colors; white letters read on each at 4.5:1 or more.
 pub const PALETTE: [u32; 8] = [0x2563eb, 0x7c3aed, 0xc026d3, 0xdc2626, 0xc2410c, 0x15803d, 0x0f766e, 0xa16207];
 
 /// A cluster in the hotbar: `id` is its target and context (see
 /// [`cluster_id`]), `target` the first part alone, `title` the context.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Tile {
     pub id: String,
     pub target: String,
@@ -50,14 +46,6 @@ pub fn short(context: &str) -> String {
 pub fn color(id: &str) -> u32 {
     let hash = id.bytes().fold(0x811c9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x01000193));
     PALETTE[hash as usize % PALETTE.len()]
-}
-
-pub fn parse(stored: &str) -> Vec<Tile> {
-    serde_json::from_str(stored).unwrap_or_default()
-}
-
-pub fn store(tiles: &[Tile]) -> String {
-    serde_json::to_string(tiles).unwrap_or_default()
 }
 
 /// The tiles whose target still exists: a removed SSH profile or saved
@@ -151,10 +139,7 @@ mod tests {
     }
 
     #[test]
-    fn tiles_round_trip_and_unknown_targets_go() {
-        let t = vec![tile("local/a"), tile("server/1/b")];
-        assert_eq!(parse(&store(&t)), t);
-        assert!(parse("nope").is_empty());
+    fn unknown_targets_go() {
         assert_eq!(ids(&keep_known(vec![tile("server/gone/x"), tile("local/y")], |t| t == "local")), ["local/y"]);
     }
 
