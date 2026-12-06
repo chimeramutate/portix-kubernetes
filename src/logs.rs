@@ -4,9 +4,12 @@
 
 use portix_extension::ui::{LogLine, Status};
 
-/// Most lines kept and asked for; extension.toml allows this `--tail`.
+/// Lines asked for at a time, per pod; extension.toml allows this `--tail`.
 pub const LINES: usize = 2000;
 pub const LINES_ARG: &str = "2000";
+/// Most lines a tab keeps: each pod of a namespace keeps its own reach, and
+/// older lines come in [`LINES`] at a time up to this.
+pub const KEEP: usize = 10_000;
 
 /// The quick ranges, as the time range shows them.
 pub const WINDOWS: [&str; 6] = ["Newest 2000 lines", "Last 15 minutes", "Last 1 hour", "Last 4 hours", "Last 24 hours", "Last 7 days"];
@@ -26,17 +29,22 @@ pub fn window_args(window: &str, from: Option<&str>, until: Option<i64>) -> Vec<
         let (cap, n) = if until.is_some() { ("--limit-bytes", LIMIT_ARG) } else { ("--tail", LINES_ARG) };
         return vec!["--since-time".into(), t.into(), cap.into(), n.into()];
     }
-    let since = match window {
-        "Last 15 minutes" => Some("15m"),
-        "Last 1 hour" => Some("1h"),
-        "Last 4 hours" => Some("4h"),
-        "Last 24 hours" => Some("24h"),
-        "Last 7 days" => Some("168h"),
-        _ => None,
-    };
-    match since {
-        Some(s) => vec!["--since".into(), s.into(), "--tail".into(), LINES_ARG.into()],
+    match window_secs(window) {
+        Some(s) if s % 3600 == 0 => vec!["--since".into(), format!("{}h", s / 3600), "--tail".into(), LINES_ARG.into()],
+        Some(s) => vec!["--since".into(), format!("{}m", s / 60), "--tail".into(), LINES_ARG.into()],
         None => vec!["--tail".into(), LINES_ARG.into()],
+    }
+}
+
+/// How far back a quick range reaches, in seconds; none for the newest lines.
+pub fn window_secs(window: &str) -> Option<i64> {
+    match window {
+        "Last 15 minutes" => Some(15 * 60),
+        "Last 1 hour" => Some(3600),
+        "Last 4 hours" => Some(4 * 3600),
+        "Last 24 hours" => Some(24 * 3600),
+        "Last 7 days" => Some(168 * 3600),
+        _ => None,
     }
 }
 
@@ -114,7 +122,7 @@ fn is_stamp(t: &str) -> bool {
 }
 
 /// A line's timestamp, if it has one.
-fn time_of(line: &str) -> Option<&str> {
+pub fn time_of(line: &str) -> Option<&str> {
     let (_, line) = split_prefix(line);
     line.split_once(' ').map(|(t, _)| t).filter(|t| is_stamp(t))
 }
@@ -134,7 +142,18 @@ fn instant(t: &str) -> Option<(i64, u32)> {
 /// [`LINES`]: a range is read forward from its start.
 /// A line without a time stays after the one before it.
 pub fn pick(texts: &[&str], until: Option<i64>) -> String {
-    let mut lines: Vec<(Option<(i64, u32)>, &str)> = Vec::new();
+    let lines = sorted(texts);
+    let Some(until) = until else {
+        let skip = lines.len().saturating_sub(KEEP);
+        return lines[skip..].iter().map(|(_, l)| format!("{l}\n")).collect();
+    };
+    lines.iter().filter(|(at, _)| at.is_none_or(|(s, _)| s <= until)).take(KEEP).map(|(_, l)| format!("{l}\n")).collect()
+}
+
+/// The lines of several logs with their moments, in time order; a line
+/// without a time has the one before it.
+fn sorted<'a>(texts: &[&'a str]) -> Vec<(Option<(i64, u32)>, &'a str)> {
+    let mut lines = Vec::new();
     for text in texts {
         let mut last = None;
         for l in text.lines() {
@@ -145,11 +164,41 @@ pub fn pick(texts: &[&str], until: Option<i64>) -> String {
         }
     }
     lines.sort_by_key(|(at, _)| *at);
-    let Some(until) = until else {
-        let skip = lines.len().saturating_sub(LINES);
-        return lines[skip..].iter().map(|(_, l)| format!("{l}\n")).collect();
-    };
-    lines.iter().filter(|(at, _)| at.is_none_or(|(s, _)| s <= until)).take(LINES).map(|(_, l)| format!("{l}\n")).collect()
+    lines
+}
+
+/// The newest [`LINES`] written before `before`, the oldest line shown.
+pub fn older(texts: &[&str], before: &str) -> String {
+    let Some(before) = instant(before) else { return String::new() };
+    let lines: Vec<_> = sorted(texts).into_iter().filter(|(at, _)| at.is_some_and(|a| a < before)).collect();
+    let skip = lines.len().saturating_sub(LINES);
+    lines[skip..].iter().map(|(_, l)| format!("{l}\n")).collect()
+}
+
+/// Where to read older lines from: as far before the oldest line as the
+/// lines shown span, scaled to [`LINES`] of them, a minute at least, and
+/// not before the range's `start`. The time for `--since-time`, and in seconds.
+pub fn older_since(oldest: &str, newest: &str, count: usize, start: Option<i64>) -> (String, i64) {
+    let (o, n) = (utc_secs(oldest).unwrap_or(0), utc_secs(newest).unwrap_or(0));
+    let span = ((n - o).max(0) * LINES as i64 / count.max(1) as i64).max(60);
+    let at = start.map_or(o - span, |s| (o - span).max(s));
+    (rfc3339(at), at)
+}
+
+/// Seconds since 1970 as RFC 3339 in UTC, as kubectl reads it.
+pub fn rfc3339(secs: i64) -> String {
+    let (days, rest) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    // The civil date from days since 1970 (Howard Hinnant's algorithm).
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rest / 3600, rest / 60 % 60, rest % 60)
 }
 
 /// The newest line's time: where a live log asks from next.
@@ -172,7 +221,7 @@ pub fn merge(lines: &mut Vec<String>, new: &str) -> usize {
             lines.push(keep(line));
         }
     }
-    let extra = lines.len().saturating_sub(LINES);
+    let extra = lines.len().saturating_sub(KEEP);
     lines.drain(..extra);
     // Many huge lines: the oldest long ones are cut back first.
     let mut total: usize = lines.iter().map(String::len).sum();
@@ -417,10 +466,47 @@ mod tests {
         let a = "2026-12-04T10:00:01Z a1\n2026-12-04T10:00:03Z a3\n";
         let b = "2026-12-04T10:00:02Z b2\n  more of b2\n";
         assert_eq!(pick(&[a, b], None), "2026-12-04T10:00:01Z a1\n2026-12-04T10:00:02Z b2\n  more of b2\n2026-12-04T10:00:03Z a3\n");
-        let many: String = (0..LINES + 50).map(|i| format!("2026-12-04T10:{:02}:{:02}Z n{i}\n", i / 60 % 60, i % 60)).collect();
+        let many: String = (0..KEEP + 50).map(|i| format!("2026-12-04T{:02}:{:02}:{:02}Z n{i}\n", 8 + i / 3600, i / 60 % 60, i % 60)).collect();
         let kept = pick(&[&many], None);
-        assert_eq!(kept.lines().count(), LINES);
-        assert!(kept.ends_with(&format!("n{}\n", LINES + 49)), "the newest stay");
+        assert_eq!(kept.lines().count(), KEEP);
+        assert!(kept.ends_with(&format!("n{}\n", KEEP + 49)), "the newest stay");
+    }
+
+    #[test]
+    fn every_pod_keeps_its_own_reach_up_to_keep() {
+        // Five pods of 2000 lines each: all of them stay, not the newest 2000 of all.
+        let pods: Vec<String> = (0..5).map(|p| (0..LINES).map(|i| format!("2026-12-04T{:02}:{:02}:{:02}Z p{p} {i}\n", 8 + i / 3600, i / 60 % 60, i % 60)).collect()).collect();
+        let texts: Vec<&str> = pods.iter().map(String::as_str).collect();
+        assert_eq!(pick(&texts, None).lines().count(), 5 * LINES);
+        let mut lines = Vec::new();
+        merge(&mut lines, &pick(&texts, None));
+        assert_eq!(lines.len(), KEEP.min(5 * LINES));
+    }
+
+    #[test]
+    fn older_lines_are_the_newest_before_the_oldest_shown() {
+        let a = "2026-12-04T10:00:01Z a1\n2026-12-04T10:00:05Z a5\n2026-12-04T10:00:09Z shown\n";
+        let b = "2026-12-04T17:00:03+07:00 b3\n  more of b3\n";
+        assert_eq!(older(&[a, b], "2026-12-04T10:00:09Z"), "2026-12-04T10:00:01Z a1\n2026-12-04T17:00:03+07:00 b3\n  more of b3\n2026-12-04T10:00:05Z a5\n");
+        let many: String = (0..LINES + 50).map(|i| format!("2026-12-04T10:{:02}:{:02}Z n{i}\n", i / 60 % 60, i % 60)).collect();
+        let got = older(&[&many], "2026-12-05T00:00:00Z");
+        assert_eq!(got.lines().count(), LINES);
+        assert!(got.ends_with(&format!("n{}\n", LINES + 49)), "the ones just before stay");
+    }
+
+    #[test]
+    fn older_lines_are_asked_from_a_span_like_the_one_shown() {
+        // 2000 lines over 15 minutes: the 15 minutes before the oldest.
+        let (since, at) = older_since("2026-12-04T10:00:00Z", "2026-12-04T10:15:00Z", LINES, None);
+        assert_eq!((since.as_str(), at), ("2026-12-04T09:45:00Z", utc_secs("2026-12-04T09:45:00Z").unwrap()));
+        // Fewer lines in the same time: further back. Never before the range's start.
+        assert_eq!(older_since("2026-12-04T10:00:00Z", "2026-12-04T10:15:00Z", LINES / 2, None).0, "2026-12-04T09:30:00Z");
+        assert_eq!(older_since("2026-12-04T10:00:00Z", "2026-12-04T10:15:00Z", LINES, utc_secs("2026-12-04T09:50:00Z")).0, "2026-12-04T09:50:00Z");
+        // All in one second: a minute back at least.
+        assert_eq!(older_since("2026-12-04T10:00:00Z", "2026-12-04T10:00:00Z", LINES, None).0, "2026-12-04T09:59:00Z");
+        assert_eq!(rfc3339(utc_secs("2024-02-29T23:59:59Z").unwrap()), "2024-02-29T23:59:59Z");
+        assert_eq!(window_secs("Last 4 hours"), Some(4 * 3600));
+        assert_eq!(window_secs("Newest 2000 lines"), None);
     }
 
     #[test]
@@ -471,8 +557,8 @@ mod tests {
         assert_eq!(lines.iter().map(|l| l.rsplit(' ').next().unwrap()).collect::<Vec<_>>(), ["a", "b", "b2", "c"]);
         assert_eq!(last_time(&lines), Some("2026-12-04T10:00:03.5Z"));
         let mut many: Vec<String> = Vec::new();
-        merge(&mut many, &"x\n".repeat(LINES + 10));
-        assert_eq!(many.len(), LINES);
+        merge(&mut many, &"x\n".repeat(KEEP + 10));
+        assert_eq!(many.len(), KEEP);
     }
 
     #[test]
@@ -565,10 +651,10 @@ mod tests {
         let b = "2026-12-04T10:00:02Z b2\n";
         let until = utc_secs("2026-12-04T17:00:05+07:00");
         assert_eq!(pick(&[a, b], until), "2026-12-04T10:00:01Z a1\n2026-12-04T10:00:02Z b2\n2026-12-04T17:00:03+07:00 a3\n  more of a3\n");
-        let many: String = (0..LINES + 50).map(|i| format!("2026-12-04T10:{:02}:{:02}Z n{i}\n", i / 60 % 60, i % 60)).collect();
+        let many: String = (0..KEEP + 50).map(|i| format!("2026-12-04T{:02}:{:02}:{:02}Z n{i}\n", 8 + i / 3600, i / 60 % 60, i % 60)).collect();
         let kept = pick(&[&many], utc_secs("2026-12-05T00:00:00Z"));
-        assert_eq!(kept.lines().count(), LINES);
-        assert!(kept.starts_with("2026-12-04T10:00:00Z n0\n"), "a range starts at its start");
+        assert_eq!(kept.lines().count(), KEEP);
+        assert!(kept.starts_with("2026-12-04T08:00:00Z n0\n"), "a range starts at its start");
     }
 
 

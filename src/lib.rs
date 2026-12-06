@@ -319,11 +319,19 @@ mod extension {
         first: usize,
         /// The line sent whole in its place, by number.
         full: Option<usize>,
+        /// How far back the range reaches, in seconds since 1970; none when it has no start.
+        start: Option<i64>,
+        /// Older lines may still be there: "Load older lines" is offered.
+        more: bool,
     }
+
+    /// Lines are numbered from here, so older lines put before them take
+    /// lower numbers and a line keeps its number.
+    const FIRST: usize = 1 << 30;
 
     impl LogTab {
         fn new(id: u32, namespace: String) -> LogTab {
-            LogTab { id, namespace, pod: None, container: None, containers: Vec::new(), window: logs::WINDOWS[1].into(), from: None, to: None, live: false, logs: None, first: 0, full: None }
+            LogTab { id, namespace, pod: None, container: None, containers: Vec::new(), window: logs::WINDOWS[1].into(), from: None, to: None, live: false, logs: None, first: FIRST, full: None, start: None, more: false }
         }
 
         fn label(&self) -> String {
@@ -1082,11 +1090,16 @@ mod extension {
                     lines
                 }))
             };
+            let at = now();
             if let Some(t) = self.tab_mut() {
                 // The new lines get new numbers: a "Show all" sent for an old one finds nothing.
                 t.first += t.logs.as_ref().and_then(|l| l.as_ref().ok()).map_or(0, Vec::len);
                 t.logs = loaded;
                 t.full = None;
+                // A range read forward from its start has nothing older; others may.
+                let forward = range && logs::range_end(t.to.as_deref(), at).is_some();
+                t.start = if range { t.from.as_deref().and_then(logs::utc_secs) } else { logs::window_secs(&t.window).map(|w| at - w) };
+                t.more = !forward && t.logs.as_ref().is_some_and(|l| l.as_ref().is_ok_and(|l| !l.is_empty()));
             }
             self.check_reach();
         }
@@ -1113,6 +1126,45 @@ mod extension {
                     self.notice = Some(format!("Live log stopped: {e}"));
                 }
             }
+        }
+
+        /// The lines written before the oldest one shown, put before it. The
+        /// span asked for widens when it held none, until the range's start.
+        fn load_older(&mut self) {
+            let Some(tab) = self.tab() else { return };
+            let Some(Ok(lines)) = &tab.logs else { return };
+            let (Some(oldest), Some(newest)) = (lines.iter().find_map(|l| logs::time_of(l)), logs::last_time(lines)) else { return };
+            let (oldest, newest, count, start) = (oldest.to_owned(), newest.to_owned(), lines.len(), tab.start);
+            let mut got = String::new();
+            let mut reached = false;
+            // ponytail: a pod with more than LIMIT_ARG bytes in the span keeps only its
+            // first part, leaving a gap before the oldest line; a narrower span would fill it.
+            for widen in [1, 4, 16] {
+                let (since, at) = logs::older_since(&oldest, &newest, (count / widen).max(1), start);
+                reached = start.is_some_and(|s| at <= s);
+                let window = vec!["--since-time".into(), since, "--limit-bytes".into(), logs::LIMIT_ARG.into()];
+                let Some(tab) = self.tab() else { return };
+                match self.logs_since(tab, &window, None, None).0 {
+                    Ok(text) => got = logs::older(&[&text], &oldest),
+                    Err(e) => return self.notice = Some(format!("Could not read older lines: {e}")),
+                }
+                if !got.is_empty() || reached {
+                    break;
+                }
+            }
+            let Some(t) = self.tab_mut() else { return };
+            let Some(Ok(lines)) = &mut t.logs else { return };
+            let older: Vec<String> = got.lines().map(str::to_owned).collect();
+            t.more = !older.is_empty() && !reached && lines.len() + older.len() < logs::KEEP;
+            match t.first.checked_sub(older.len()) {
+                Some(first) => t.first = first,
+                // Out of numbers below: every line takes a new one.
+                None => {
+                    t.first += lines.len();
+                    t.full = None;
+                }
+            }
+            lines.splice(0..0, older);
         }
 
         /// Saves a new connection once kubectl lists its contexts, then connects to it.
@@ -1576,13 +1628,13 @@ mod extension {
                 controls.push(Node::Button { id: "live".into(), label: if tab.live { "Live: on".into() } else { "Live: off".into() }, primary: tab.live });
             }
             parts.push(Node::row(controls));
-            if range && tab.logs.as_ref().is_some_and(|l| l.as_ref().is_ok_and(|l| l.len() >= logs::LINES)) {
-                let note = if logs::range_end(tab.to.as_deref(), now()).is_some() {
-                    format!("Showing the first {} lines from the start. Pick a later start to see more.", logs::LINES)
-                } else {
-                    format!("Showing the newest {} lines. Pick an earlier end to see older ones.", logs::LINES)
-                };
-                parts.push(Node::text(note, TextStyle::Muted));
+            let shown = tab.logs.as_ref().and_then(|l| l.as_ref().ok()).map_or(0, Vec::len);
+            if range && shown >= logs::KEEP && logs::range_end(tab.to.as_deref(), now()).is_some() {
+                parts.push(Node::text(format!("Showing the first {} lines from the start. Pick a later start to see more.", logs::KEEP), TextStyle::Muted));
+            } else if tab.more && shown < logs::KEEP {
+                parts.push(Node::row(vec![Node::Button { id: "older".into(), label: "Load older lines".into(), primary: false }]));
+            } else if shown >= logs::KEEP {
+                parts.push(Node::text(format!("Showing the newest {} lines. Pick an absolute range for earlier ones.", logs::KEEP), TextStyle::Muted));
             }
             parts.push(match &tab.logs {
                 None => Node::text("Pick a time range.", TextStyle::Muted),
@@ -1865,6 +1917,7 @@ mod extension {
                             t.live = !t.live;
                         }
                     }
+                    "older" => s.load_older(),
                     "tick" if s.cl.section == LOGS && s.tab().is_some_and(|t| t.live) => s.follow(),
                     _ => {}
                 }
