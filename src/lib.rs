@@ -299,10 +299,8 @@ mod extension {
         /// The Services and Ingresses that reach its pods.
         routes: Vec<deployments::Route>,
         yaml: Option<Result<String, String>>,
-        /// A new number of pods, waiting for the user to confirm it.
+        /// The number of pods to scale to; 0 waits for the user to confirm it.
         ask: Option<u64>,
-        /// The number of pods being picked with − and +, before Scale.
-        target: Option<u64>,
         /// The tab shown: pods, reached, containers, conditions or yaml.
         tab: String,
     }
@@ -887,7 +885,7 @@ mod extension {
             self.pods_for(ns);
             let tab = self.cl.deployment.as_ref().filter(|o| o.id == id).map_or_else(|| "pods".to_owned(), |o| o.tab.clone());
             let yaml = (tab == "yaml").then(|| self.one_deployment(kind, ns, name, "yaml"));
-            self.cl.deployment = Some(OpenDeployment { kind, id: id.to_owned(), read, routes, yaml, ask: None, target: None, tab });
+            self.cl.deployment = Some(OpenDeployment { kind, id: id.to_owned(), read, routes, yaml, ask: None, tab });
         }
 
         /// The change the user confirmed, then the page read again.
@@ -902,7 +900,7 @@ mod extension {
                 self.cl.rolling = Some(Rolling { kind, ids: vec![id.clone()], since: now() });
             }
             self.notice = Some(match ran {
-                Ok(_) => format!("Scaled {name} to {ask} pods."),
+                Ok(_) => format!("Scaled {name} to {}.", pod_count(ask)),
                 Err(e) => e,
             });
             // What was listed before the change is not true any more.
@@ -1439,8 +1437,8 @@ mod extension {
                 _ if self.cl.deployment.is_some() => self.deployment_view(&mut parts),
                 _ => self.listing_view(&mut parts),
             }
-            // What was just done goes under the page's first row of buttons, never
-            // above it: buttons that jump down as it shows get the wrong click.
+            // What was just done goes under the page's rows of buttons, never
+            // above them: buttons that jump down as it shows get the wrong click.
             let mut said = Vec::new();
             self.notice(&mut said);
             if self.rolling_here().is_some() {
@@ -1451,7 +1449,8 @@ mod extension {
                 }
                 said.push(Node::Refresh { event: "rollout".into() });
             }
-            let at = parts.iter().position(|n| matches!(n, Node::Row { .. })).map_or(0, |i| i + 1);
+            let body = parts.iter().position(|n| !matches!(n, Node::Row { .. } | Node::Text { .. } | Node::Confirm { .. })).unwrap_or(parts.len());
+            let at = parts[..body].iter().rposition(|n| matches!(n, Node::Row { .. })).map_or(0, |i| i + 1);
             parts.splice(at..at, said);
             parts
         }
@@ -1507,28 +1506,17 @@ mod extension {
                 }
             };
             parts.push(Node::row(actions));
-            // The name, and beside it − and + to pick the number of pods; Scale asks before changing it.
-            let mut head = vec![Node::text(d.name.clone(), TextStyle::Title)];
-            {
-                let target = open.target.unwrap_or(d.replicas);
-                head.extend([
-                    Node::text("Pods", TextStyle::Muted),
-                    Node::Button { id: "scale-down".into(), label: "\u{2212}".into(), primary: false },
-                    Node::text(target.to_string(), TextStyle::Title),
-                    Node::Button { id: "scale-up".into(), label: "+".into(), primary: false },
-                ]);
-                if target != d.replicas {
-                    head.push(Node::Button { id: "scale-apply".into(), label: format!("Scale to {target}"), primary: true });
-                    head.push(Node::Button { id: "scale-reset".into(), label: "Reset".into(), primary: false });
-                }
-            }
-            parts.push(Node::row(head));
-            if let Some(ask) = open.ask {
-                let (text, confirm) = match ask {
-                    0 => (format!("It runs {} now, and stops serving until it is scaled up again.", pod_count(d.replicas)), "Scale to 0"),
-                    _ => (format!("It runs {} now.", pod_count(d.replicas)), "Scale"),
-                };
-                parts.push(Node::Confirm { id: "scale-confirm".into(), title: format!("Scale {} to {}?", d.name, pod_count(ask)), text, confirm: confirm.into() });
+            // The name, and beside it − and + that scale it at once; only 0 asks first.
+            parts.push(Node::row(vec![
+                Node::text(d.name.clone(), TextStyle::Title),
+                Node::text("Pods", TextStyle::Muted),
+                Node::Button { id: "scale-down".into(), label: "\u{2212}".into(), primary: false },
+                Node::text(d.replicas.to_string(), TextStyle::Title),
+                Node::Button { id: "scale-up".into(), label: "+".into(), primary: false },
+            ]));
+            if open.ask == Some(0) {
+                let text = format!("It runs {} now, and stops serving until it is scaled up again.", pod_count(d.replicas));
+                parts.push(Node::Confirm { id: "scale-confirm".into(), title: format!("Scale {} to 0 pods?", d.name), text, confirm: "Scale to 0".into() });
             }
             // How it rolls out, shown on the Conditions tab: the pods table has the counts.
             let mut rollout = vec![d.strategy.clone()];
@@ -1910,20 +1898,15 @@ mod extension {
                             o.ask = None;
                         }
                     }
+                    // One pod more or less, sent at once; 0 waits for the dialog.
                     "scale-down" | "scale-up" => {
-                        if let Some(o) = &mut s.cl.deployment {
-                            let now = o.target.or(o.read.as_ref().ok().map(|d| d.replicas)).unwrap_or(0);
-                            o.target = Some(if id == "scale-up" { (now + 1).min(100) } else { now.saturating_sub(1) });
-                        }
-                    }
-                    "scale-reset" => {
-                        if let Some(o) = &mut s.cl.deployment {
-                            o.target = None;
-                        }
-                    }
-                    "scale-apply" => {
-                        if let Some(o) = &mut s.cl.deployment {
-                            o.ask = o.target;
+                        let now = s.cl.deployment.as_ref().and_then(|o| o.read.as_ref().ok()).map(|d| d.replicas);
+                        let want = now.map(|n| if id == "scale-up" { (n + 1).min(100) } else { n.saturating_sub(1) });
+                        if let (Some(o), Some(want)) = (&mut s.cl.deployment, want.filter(|w| Some(*w) != now)) {
+                            o.ask = Some(want);
+                            if want > 0 {
+                                s.change_deployment();
+                            }
                         }
                     }
                     // A tick toggles one deployment; the heading's, all or none.
