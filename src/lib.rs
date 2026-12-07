@@ -313,6 +313,11 @@ mod extension {
     /// How long a rollout is watched before the page stops refreshing itself.
     const WATCH_ROLLOUT: i64 = 600;
 
+    /// "1 pod", "3 pods".
+    fn pod_count(n: u64) -> String {
+        if n == 1 { "1 pod".into() } else { format!("{n} pods") }
+    }
+
     /// A section as it was listed, with when.
     struct Seen {
         at: i64,
@@ -925,6 +930,7 @@ mod extension {
                 self.cl.rolling = Some(Rolling { kind, ids: started, since: now() });
             }
             self.notice = Some(match failed.len() {
+                0 if ids.len() == 1 => format!("Redeployed {}: its pods are replaced one by one.", ids[0].split_once('/').map_or(ids[0].as_str(), |(_, n)| n)),
                 0 => format!("Redeployed {} {kind}s: their pods are replaced one by one.", ids.len()),
                 n => format!("{n} of {} could not be redeployed. {}", ids.len(), failed.join(" · ")),
             });
@@ -1503,7 +1509,7 @@ mod extension {
                 }
             };
             // − and + pick the number of pods; Scale asks before changing it.
-            if open.ask.is_none() {
+            {
                 let target = open.target.unwrap_or(d.replicas);
                 actions.extend([
                     Node::text("Pods", TextStyle::Muted),
@@ -1518,12 +1524,11 @@ mod extension {
             }
             parts.push(Node::row(actions));
             if let Some(ask) = open.ask {
-                let (question, button) = match ask {
-                    0 => (format!("Scale {} from {} to 0 pods? It stops serving until it is scaled up again.", d.name, d.replicas), "Scale to 0"),
-                    n => (format!("Scale {} from {} to {n} pods?", d.name, d.replicas), "Scale"),
+                let (text, confirm) = match ask {
+                    0 => (format!("It runs {} now, and stops serving until it is scaled up again.", pod_count(d.replicas)), "Scale to 0"),
+                    _ => (format!("It runs {} now.", pod_count(d.replicas)), "Scale"),
                 };
-                parts.push(Node::text(question, TextStyle::Title));
-                parts.push(Node::row(vec![Node::Button { id: "confirm".into(), label: button.into(), primary: true }, Node::Button { id: "cancel-ask".into(), label: "Cancel".into(), primary: false }]));
+                parts.push(Node::Confirm { id: "scale-confirm".into(), title: format!("Scale {} to {}?", d.name, pod_count(ask)), text, confirm: confirm.into() });
             }
             parts.push(Node::text(d.name.clone(), TextStyle::Title));
             // The counts and how it rolls out, one row to read or copy from.
@@ -1643,15 +1648,17 @@ mod extension {
                     if deploys && !self.cl.checked.is_empty() {
                         let n = self.cl.checked.len();
                         let names: Vec<&str> = self.cl.checked.iter().map(|id| id.split_once('/').map_or(id.as_str(), |(_, n)| n)).collect();
+                        parts.push(Node::row(vec![
+                            Node::text(format!("{n} selected"), TextStyle::Body),
+                            Node::Button { id: "redeploy-checked".into(), label: format!("Redeploy {n}"), primary: true },
+                            Node::Button { id: "clear-checked".into(), label: "Clear".into(), primary: false },
+                        ]));
                         if self.cl.ask_checked {
-                            parts.push(Node::text(format!("Redeploy {n} {}? Their pods are replaced one by one: {}.", label.to_lowercase(), names.join(", ")), TextStyle::Title));
-                            parts.push(Node::row(vec![Node::Button { id: "confirm-checked".into(), label: format!("Redeploy {n}"), primary: true }, Node::Button { id: "cancel-checked".into(), label: "Cancel".into(), primary: false }]));
-                        } else {
-                            parts.push(Node::row(vec![
-                                Node::text(format!("{n} selected"), TextStyle::Body),
-                                Node::Button { id: "redeploy-checked".into(), label: format!("Redeploy {n}"), primary: true },
-                                Node::Button { id: "clear-checked".into(), label: "Clear".into(), primary: false },
-                            ]));
+                            let (title, text) = match names.as_slice() {
+                                [one] => (format!("Redeploy {one}?"), "Its pods are replaced one by one.".to_owned()),
+                                _ => (format!("Redeploy {n} {}?", label.to_lowercase()), format!("Their pods are replaced one by one: {}.", names.join(", "))),
+                            };
+                            parts.push(Node::Confirm { id: "redeploy-confirm".into(), title, text, confirm: "Redeploy".into() });
                         }
                     }
                     parts.push(Node::Table {
@@ -1911,7 +1918,12 @@ mod extension {
                             o.yaml = yaml;
                         }
                     }
-                    "confirm" => s.change_deployment(),
+                    "scale-confirm" if value == "yes" => s.change_deployment(),
+                    "scale-confirm" => {
+                        if let Some(o) = &mut s.cl.deployment {
+                            o.ask = None;
+                        }
+                    }
                     "scale-down" | "scale-up" => {
                         if let Some(o) = &mut s.cl.deployment {
                             let now = o.target.or(o.read.as_ref().ok().map(|d| d.replicas)).unwrap_or(0);
@@ -1941,17 +1953,12 @@ mod extension {
                         s.cl.ask_checked = false;
                     }
                     "redeploy-checked" => s.cl.ask_checked = !s.cl.checked.is_empty(),
-                    "cancel-checked" => s.cl.ask_checked = false,
                     "clear-checked" => {
                         s.cl.checked.clear();
                         s.cl.ask_checked = false;
                     }
-                    "confirm-checked" if s.cl.ask_checked => s.redeploy_checked(),
-                    "cancel-ask" => {
-                        if let Some(o) = &mut s.cl.deployment {
-                            o.ask = None;
-                        }
-                    }
+                    "redeploy-confirm" if value == "yes" && s.cl.ask_checked => s.redeploy_checked(),
+                    "redeploy-confirm" => s.cl.ask_checked = false,
                     "pod" => {
                         let ns = s.tab().map(|t| t.namespace.clone()).unwrap_or_default();
                         if value == ALL_PODS { s.show_all(ns) } else { s.open_pod(&format!("{ns}/{value}"), false) }
