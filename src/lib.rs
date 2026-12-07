@@ -1496,9 +1496,7 @@ mod extension {
             let name = open.id.split_once('/').map_or(open.id.as_str(), |(_, n)| n);
             let stateful = open.kind == "statefulset";
             let back = format!("\u{2190} {}", if stateful { "StatefulSets" } else { "Deployments" });
-            let mut actions = vec![
-                Node::Button { id: "deployment-back".into(), label: back, primary: false },
-            ];
+            let actions = vec![Node::Button { id: "deployment-back".into(), label: back, primary: false }];
             let d = match &open.read {
                 Ok(d) => d,
                 Err(e) => {
@@ -1508,21 +1506,23 @@ mod extension {
                     return;
                 }
             };
-            // − and + pick the number of pods; Scale asks before changing it.
+            parts.push(Node::row(actions));
+            // The name, and beside it − and + to pick the number of pods; Scale asks before changing it.
+            let mut head = vec![Node::text(d.name.clone(), TextStyle::Title)];
             {
                 let target = open.target.unwrap_or(d.replicas);
-                actions.extend([
+                head.extend([
                     Node::text("Pods", TextStyle::Muted),
                     Node::Button { id: "scale-down".into(), label: "\u{2212}".into(), primary: false },
                     Node::text(target.to_string(), TextStyle::Title),
                     Node::Button { id: "scale-up".into(), label: "+".into(), primary: false },
                 ]);
                 if target != d.replicas {
-                    actions.push(Node::Button { id: "scale-apply".into(), label: format!("Scale to {target}"), primary: true });
-                    actions.push(Node::Button { id: "scale-reset".into(), label: "Reset".into(), primary: false });
+                    head.push(Node::Button { id: "scale-apply".into(), label: format!("Scale to {target}"), primary: true });
+                    head.push(Node::Button { id: "scale-reset".into(), label: "Reset".into(), primary: false });
                 }
             }
-            parts.push(Node::row(actions));
+            parts.push(Node::row(head));
             if let Some(ask) = open.ask {
                 let (text, confirm) = match ask {
                     0 => (format!("It runs {} now, and stops serving until it is scaled up again.", pod_count(d.replicas)), "Scale to 0"),
@@ -1530,7 +1530,6 @@ mod extension {
                 };
                 parts.push(Node::Confirm { id: "scale-confirm".into(), title: format!("Scale {} to {}?", d.name, pod_count(ask)), text, confirm: confirm.into() });
             }
-            parts.push(Node::text(d.name.clone(), TextStyle::Title));
             // How it rolls out, shown on the Conditions tab: the pods table has the counts.
             let mut rollout = vec![d.strategy.clone()];
             let more: &[(&str, &String)] = if stateful { &[("partition", &d.partition), ("pod order", &d.pod_policy), ("service", &d.service)] } else { &[("max surge", &d.surge), ("max unavailable", &d.unavailable)] };
