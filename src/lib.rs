@@ -299,18 +299,12 @@ mod extension {
         /// The Services and Ingresses that reach its pods.
         routes: Vec<deployments::Route>,
         yaml: Option<Result<String, String>>,
-        ask: Option<Ask>,
+        /// A new number of pods, waiting for the user to confirm it.
+        ask: Option<u64>,
         /// The number of pods being picked with − and +, before Scale.
         target: Option<u64>,
         /// The tab shown: pods, reached, containers, conditions or yaml.
         tab: String,
-    }
-
-    /// A change to the cluster, asked first.
-    #[derive(Clone, Copy, PartialEq)]
-    enum Ask {
-        Redeploy,
-        Scale(u64),
     }
 
     /// How long a section listed stays good to show again; Refresh asks anyway.
@@ -897,23 +891,14 @@ mod extension {
             let (Some(ask), Some((ns, name))) = (open.ask, open.id.split_once('/')) else { return };
             let (kind, id, ns, name) = (open.kind, open.id.clone(), ns.to_owned(), name.to_owned());
             let (source, ctx) = (self.source(), self.context());
-            let count = match ask {
-                Ask::Scale(n) => n.to_string(),
-                Ask::Redeploy => String::new(),
-            };
-            let mut args = vec!["--context", &ctx, "--namespace", &ns];
-            match ask {
-                Ask::Redeploy => args.extend(["rollout", "restart", kind, &name]),
-                Ask::Scale(_) => args.extend(["scale", kind, &name, "--replicas", &count]),
-            }
-            let ran = kubectl(&source, &args);
+            let count = ask.to_string();
+            let ran = kubectl(&source, &["--context", &ctx, "--namespace", &ns, "scale", kind, &name, "--replicas", &count]);
             if ran.is_ok() {
                 self.cl.rolling = Some(Rolling { kind, ids: vec![id.clone()], since: now() });
             }
-            self.notice = Some(match (ran, ask) {
-                (Ok(_), Ask::Redeploy) => format!("Redeployed {name}: its pods are replaced one by one."),
-                (Ok(_), Ask::Scale(n)) => format!("Scaled {name} to {n} pods."),
-                (Err(e), _) => e,
+            self.notice = Some(match ran {
+                Ok(_) => format!("Scaled {name} to {ask} pods."),
+                Err(e) => e,
             });
             // What was listed before the change is not true any more.
             self.cl.seen.retain(|(section, _), _| workload(section).is_none() && section != "pods" && section != OVERVIEW);
@@ -1507,7 +1492,6 @@ mod extension {
             let back = format!("\u{2190} {}", if stateful { "StatefulSets" } else { "Deployments" });
             let mut actions = vec![
                 Node::Button { id: "deployment-back".into(), label: back, primary: false },
-                Node::Button { id: "redeploy".into(), label: "Redeploy".into(), primary: false },
             ];
             let d = match &open.read {
                 Ok(d) => d,
@@ -1535,10 +1519,8 @@ mod extension {
             parts.push(Node::row(actions));
             if let Some(ask) = open.ask {
                 let (question, button) = match ask {
-                    Ask::Redeploy if stateful => (format!("Redeploy {}? Its pods are replaced one at a time, the highest number first, each keeping its name and volume.", d.name), "Redeploy"),
-                    Ask::Redeploy => (format!("Redeploy {}? Its pods are replaced one by one, so it keeps serving while they start.", d.name), "Redeploy"),
-                    Ask::Scale(0) => (format!("Scale {} from {} to 0 pods? It stops serving until it is scaled up again.", d.name, d.replicas), "Scale to 0"),
-                    Ask::Scale(n) => (format!("Scale {} from {} to {n} pods?", d.name, d.replicas), "Scale"),
+                    0 => (format!("Scale {} from {} to 0 pods? It stops serving until it is scaled up again.", d.name, d.replicas), "Scale to 0"),
+                    n => (format!("Scale {} from {} to {n} pods?", d.name, d.replicas), "Scale"),
                 };
                 parts.push(Node::text(question, TextStyle::Title));
                 parts.push(Node::row(vec![Node::Button { id: "confirm".into(), label: button.into(), primary: true }, Node::Button { id: "cancel-ask".into(), label: "Cancel".into(), primary: false }]));
@@ -1929,11 +1911,6 @@ mod extension {
                             o.yaml = yaml;
                         }
                     }
-                    "redeploy" => {
-                        if let Some(o) = &mut s.cl.deployment {
-                            o.ask = Some(Ask::Redeploy);
-                        }
-                    }
                     "confirm" => s.change_deployment(),
                     "scale-down" | "scale-up" => {
                         if let Some(o) = &mut s.cl.deployment {
@@ -1948,7 +1925,7 @@ mod extension {
                     }
                     "scale-apply" => {
                         if let Some(o) = &mut s.cl.deployment {
-                            o.ask = o.target.map(Ask::Scale);
+                            o.ask = o.target;
                         }
                     }
                     // A tick toggles one deployment; the heading's, all or none.
