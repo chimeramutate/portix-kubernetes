@@ -136,7 +136,7 @@ pub fn pod_table(pods: &[Pod], now: i64, all: bool) -> Table {
 
 fn columns(kind: &str) -> &'static [&'static str] {
     match kind {
-        "nodes" => &["Name", "Status", "Roles", "Version", "Age"],
+        "nodes" => &["Name", "Status", "Internal IP", "Roles", "Version", "Age"],
         "namespaces" => &["Name", "Status", "Age"],
         "events" => &["Message", "Type", "Object", "Reason", "Count", "Age"],
         "deployments" => &["Name", "Ready", "Up to date", "Available", "Age"],
@@ -179,7 +179,8 @@ fn cells(kind: &str, i: &Value, now: i64) -> (Vec<String>, Option<Status>) {
             let mut roles: Vec<&str> = i["metadata"]["labels"].as_object().into_iter().flatten().filter_map(|(k, _)| k.strip_prefix("node-role.kubernetes.io/")).collect();
             roles.sort();
             let roles = if roles.is_empty() { "-".to_owned() } else { roles.join(", ") };
-            (vec![name, (if ok { "Ready" } else { "NotReady" }).into(), roles, text(status, &["nodeInfo", "kubeletVersion"]), created], Some(if ok { Status::Ok } else { Status::Error }))
+            let ip = status["addresses"].as_array().into_iter().flatten().find(|a| a["type"] == "InternalIP").and_then(|a| a["address"].as_str()).unwrap_or("-").to_owned();
+            (vec![name, (if ok { "Ready" } else { "NotReady" }).into(), ip, roles, text(status, &["nodeInfo", "kubeletVersion"]), created], Some(if ok { Status::Ok } else { Status::Error }))
         }
         "namespaces" => {
             let phase = text(status, &["phase"]);
@@ -293,10 +294,12 @@ mod tests {
         assert_eq!(t.rows[1].cells, ["web", "1/3", "3", "1", "1d", "shop"]);
         assert_eq!((t.rows[0].status, t.rows[1].status), (Some(Status::Ok), Some(Status::Warning)));
 
-        let nodes = r#"{"items":[{"metadata":{"name":"n1","labels":{"node-role.kubernetes.io/control-plane":""},"creationTimestamp":"2025-12-01T00:00:00Z"},"status":{"conditions":[{"type":"Ready","status":"False"}],"nodeInfo":{"kubeletVersion":"v1.30.4"}}}]}"#;
+        let nodes = r#"{"items":[{"metadata":{"name":"n1","labels":{"node-role.kubernetes.io/control-plane":""},"creationTimestamp":"2025-12-01T00:00:00Z"},"status":{"conditions":[{"type":"Ready","status":"False"}],"addresses":[{"type":"Hostname","address":"n1"},{"type":"InternalIP","address":"10.0.0.11"}],"nodeInfo":{"kubeletVersion":"v1.30.4"}}},
+            {"metadata":{"name":"n2","creationTimestamp":"2025-12-01T00:00:00Z"},"status":{"conditions":[{"type":"Ready","status":"True"}],"nodeInfo":{"kubeletVersion":"v1.30.4"}}}]}"#;
         let t = table("nodes", nodes, now, true).unwrap();
-        assert_eq!(t.rows[0].cells, ["n1", "NotReady", "control-plane", "v1.30.4", "3d"]);
-        assert_eq!((t.rows[0].status, t.columns.len()), (Some(Status::Error), 5), "nodes have no namespace column");
+        assert_eq!(t.rows[0].cells, ["n1", "NotReady", "10.0.0.11", "control-plane", "v1.30.4", "3d"]);
+        assert_eq!(t.rows[1].cells[2], "-", "a node that reports no address");
+        assert_eq!((t.rows[0].status, t.columns.len()), (Some(Status::Error), 6), "nodes have no namespace column");
 
         let events = r#"{"items":[{"metadata":{"name":"e1","namespace":"shop"},"type":"Normal","reason":"Pulled","message":"ok","involvedObject":{"kind":"Pod","name":"web-1"},"lastTimestamp":"2025-12-03T23:00:00Z"},
             {"metadata":{"name":"e2","namespace":"shop"},"type":"Warning","reason":"BackOff","message":"Back-off\nrestarting","count":5,"involvedObject":{"kind":"Pod","name":"web-1"},"lastTimestamp":"2025-12-03T23:59:00Z"}]}"#;

@@ -274,6 +274,18 @@ mod extension {
         checked: Vec<String>,
         /// The ticked deployments' redeploy, waiting to be confirmed.
         ask_checked: bool,
+        /// Deployments redeployed or scaled lately: their page or list refreshes
+        /// itself until each one's pods are all new and ready.
+        rolling: Option<Rolling>,
+    }
+
+    /// A change being rolled out, watched.
+    #[derive(Clone)]
+    struct Rolling {
+        kind: &'static str,
+        /// `namespace/name` of each.
+        ids: Vec<String>,
+        since: i64,
     }
 
     /// A deployment's page: what was read, its YAML when shown, and a change
@@ -287,22 +299,22 @@ mod extension {
         /// The Services and Ingresses that reach its pods.
         routes: Vec<deployments::Route>,
         yaml: Option<Result<String, String>>,
-        ask: Option<Ask>,
-        /// The number of pods being picked with − and +, before Scale.
-        target: Option<u64>,
+        /// The number of pods to scale to; 0 waits for the user to confirm it.
+        ask: Option<u64>,
         /// The tab shown: pods, reached, containers, conditions or yaml.
         tab: String,
     }
 
-    /// A change to the cluster, asked first.
-    #[derive(Clone, Copy, PartialEq)]
-    enum Ask {
-        Redeploy,
-        Scale(u64),
-    }
-
     /// How long a section listed stays good to show again; Refresh asks anyway.
     const FRESH: i64 = 30;
+
+    /// How long a rollout is watched before the page stops refreshing itself.
+    const WATCH_ROLLOUT: i64 = 600;
+
+    /// "1 pod", "3 pods".
+    fn pod_count(n: u64) -> String {
+        if n == 1 { "1 pod".into() } else { format!("{n} pods") }
+    }
 
     /// A section as it was listed, with when.
     struct Seen {
@@ -873,7 +885,7 @@ mod extension {
             self.pods_for(ns);
             let tab = self.cl.deployment.as_ref().filter(|o| o.id == id).map_or_else(|| "pods".to_owned(), |o| o.tab.clone());
             let yaml = (tab == "yaml").then(|| self.one_deployment(kind, ns, name, "yaml"));
-            self.cl.deployment = Some(OpenDeployment { kind, id: id.to_owned(), read, routes, yaml, ask: None, target: None, tab });
+            self.cl.deployment = Some(OpenDeployment { kind, id: id.to_owned(), read, routes, yaml, ask: None, tab });
         }
 
         /// The change the user confirmed, then the page read again.
@@ -882,19 +894,14 @@ mod extension {
             let (Some(ask), Some((ns, name))) = (open.ask, open.id.split_once('/')) else { return };
             let (kind, id, ns, name) = (open.kind, open.id.clone(), ns.to_owned(), name.to_owned());
             let (source, ctx) = (self.source(), self.context());
-            let count = match ask {
-                Ask::Scale(n) => n.to_string(),
-                Ask::Redeploy => String::new(),
-            };
-            let mut args = vec!["--context", &ctx, "--namespace", &ns];
-            match ask {
-                Ask::Redeploy => args.extend(["rollout", "restart", kind, &name]),
-                Ask::Scale(_) => args.extend(["scale", kind, &name, "--replicas", &count]),
+            let count = ask.to_string();
+            let ran = kubectl(&source, &["--context", &ctx, "--namespace", &ns, "scale", kind, &name, "--replicas", &count]);
+            if ran.is_ok() {
+                self.cl.rolling = Some(Rolling { kind, ids: vec![id.clone()], since: now() });
             }
-            self.notice = Some(match (kubectl(&source, &args), ask) {
-                (Ok(_), Ask::Redeploy) => format!("Redeployed {name}: its pods are replaced one by one."),
-                (Ok(_), Ask::Scale(n)) => format!("Scaled {name} to {n} pods."),
-                (Err(e), _) => e,
+            self.notice = Some(match ran {
+                Ok(_) => format!("Scaled {name} to {}.", pod_count(ask)),
+                Err(e) => e,
             });
             // What was listed before the change is not true any more.
             self.cl.seen.retain(|(section, _), _| workload(section).is_none() && section != "pods" && section != OVERVIEW);
@@ -916,7 +923,12 @@ mod extension {
                 .collect();
             let answers = kubectl_all(&source, calls);
             let failed: Vec<String> = ids.iter().zip(&answers).filter_map(|(id, a)| a.as_ref().err().map(|e| format!("{id}: {e}"))).collect();
+            let started: Vec<String> = ids.iter().zip(&answers).filter(|(_, a)| a.is_ok()).map(|(id, _)| id.clone()).collect();
+            if !started.is_empty() {
+                self.cl.rolling = Some(Rolling { kind, ids: started, since: now() });
+            }
             self.notice = Some(match failed.len() {
+                0 if ids.len() == 1 => format!("Redeployed {}: its pods are replaced one by one.", ids[0].split_once('/').map_or(ids[0].as_str(), |(_, n)| n)),
                 0 => format!("Redeployed {} {kind}s: their pods are replaced one by one.", ids.len()),
                 n => format!("{n} of {} could not be redeployed. {}", ids.len(), failed.join(" · ")),
             });
@@ -924,6 +936,49 @@ mod extension {
             self.cl.pods_seen.clear();
             self.cl.pods_of.clear();
             self.load_section();
+        }
+
+        /// The rollout being watched, when the page shown is about it: the
+        /// deployment's own page, or the list it was ticked in.
+        fn rolling_here(&self) -> Option<&Rolling> {
+            let r = self.cl.rolling.as_ref()?;
+            let here = match &self.cl.deployment {
+                Some(o) => r.ids.contains(&o.id),
+                None => workload(&self.cl.section) == Some(r.kind),
+            };
+            here.then_some(r)
+        }
+
+        /// Every 2 seconds while a rollout shows: the page read again, and
+        /// the watch ends once every pod is new and ready.
+        fn rollout_tick(&mut self) {
+            let Some(r) = self.rolling_here().cloned() else { return };
+            let names = r.ids.iter().map(|id| id.split_once('/').map_or(id.as_str(), |(_, n)| n)).collect::<Vec<_>>().join(", ");
+            if now() - r.since > WATCH_ROLLOUT {
+                self.cl.rolling = None;
+                self.notice = Some(format!("{names} is still rolling out after {} minutes. Refresh to see how it goes.", WATCH_ROLLOUT / 60));
+                return;
+            }
+            self.cl.pods_seen.clear();
+            self.cl.pods_of.clear();
+            let settled = match self.cl.deployment.as_ref().map(|o| (o.kind, o.id.clone())) {
+                Some((kind, id)) => {
+                    self.open_deployment(kind, &id);
+                    self.cl.deployment.as_ref().is_some_and(|o| o.read.as_ref().is_ok_and(|d| d.settled))
+                }
+                None => {
+                    let (source, ctx) = (self.source(), self.context());
+                    let calls = r.ids.iter().filter_map(|id| id.split_once('/')).map(|(ns, name)| ["--context", &ctx, "--namespace", ns, "get", r.kind, name, "-o", "json"].map(String::from).to_vec()).collect();
+                    let settled = kubectl_all(&source, calls).iter().all(|a| a.as_ref().ok().and_then(|b| deployments::parse(b).ok()).is_some_and(|d| d.settled));
+                    self.cl.seen.retain(|(section, _), _| workload(section).is_none());
+                    self.load_section();
+                    settled
+                }
+            };
+            if settled {
+                self.cl.rolling = None;
+                self.notice = Some(format!("Rolled out {names}: every pod is new and ready."));
+            }
         }
 
         fn open_section(&mut self, section: &str) {
@@ -1264,7 +1319,7 @@ mod extension {
         fn notice(&self, parts: &mut Vec<Node>) {
             if let Some(n) = &self.notice {
                 // Done messages read quietly; anything else is why something failed.
-                let done = ["Saved ", "Removed ", "Logged in again", "Redeployed ", "Scaled "].iter().any(|d| n.starts_with(d));
+                let done = ["Saved ", "Removed ", "Logged in again", "Redeployed ", "Scaled ", "Rolled out "].iter().any(|d| n.starts_with(d));
                 parts.push(Node::text(n.clone(), if done { TextStyle::Muted } else { TextStyle::Error }));
             }
         }
@@ -1372,7 +1427,6 @@ mod extension {
         /// The right side: the section open.
         fn main(&self) -> Vec<Node> {
             let mut parts = Vec::new();
-            self.notice(&mut parts);
             if self.expired() {
                 parts.push(Node::Empty { title: "The Rancher login has expired".into(), text: "Type the password again to get a new token.".into() });
                 parts.push(Node::Form { id: "relogin".into(), fields: vec![Field { name: "password".into(), label: "Password".into(), placeholder: String::new(), secret: true }], submit: "Log in again".into() });
@@ -1383,6 +1437,21 @@ mod extension {
                 _ if self.cl.deployment.is_some() => self.deployment_view(&mut parts),
                 _ => self.listing_view(&mut parts),
             }
+            // What was just done goes under the page's rows of buttons, never
+            // above them: buttons that jump down as it shows get the wrong click.
+            let mut said = Vec::new();
+            self.notice(&mut said);
+            if self.rolling_here().is_some() {
+                let rolling = "Updating until every pod is new and ready.";
+                match said.first_mut() {
+                    Some(Node::Text { text, style: TextStyle::Muted }) => *text = format!("{text} {rolling}"),
+                    _ => said.push(Node::text(rolling, TextStyle::Muted)),
+                }
+                said.push(Node::Refresh { event: "rollout".into() });
+            }
+            let body = parts.iter().position(|n| !matches!(n, Node::Row { .. } | Node::Text { .. } | Node::Confirm { .. })).unwrap_or(parts.len());
+            let at = parts[..body].iter().rposition(|n| matches!(n, Node::Row { .. })).map_or(0, |i| i + 1);
+            parts.splice(at..at, said);
             parts
         }
 
@@ -1426,10 +1495,7 @@ mod extension {
             let name = open.id.split_once('/').map_or(open.id.as_str(), |(_, n)| n);
             let stateful = open.kind == "statefulset";
             let back = format!("\u{2190} {}", if stateful { "StatefulSets" } else { "Deployments" });
-            let mut actions = vec![
-                Node::Button { id: "deployment-back".into(), label: back, primary: false },
-                Node::Button { id: "redeploy".into(), label: "Redeploy".into(), primary: false },
-            ];
+            let actions = vec![Node::Button { id: "deployment-back".into(), label: back, primary: false }];
             let d = match &open.read {
                 Ok(d) => d,
                 Err(e) => {
@@ -1439,55 +1505,27 @@ mod extension {
                     return;
                 }
             };
-            // − and + pick the number of pods; Scale asks before changing it.
-            if open.ask.is_none() {
-                let target = open.target.unwrap_or(d.replicas);
-                actions.extend([
-                    Node::text("Pods", TextStyle::Muted),
-                    Node::Button { id: "scale-down".into(), label: "\u{2212}".into(), primary: false },
-                    Node::text(target.to_string(), TextStyle::Title),
-                    Node::Button { id: "scale-up".into(), label: "+".into(), primary: false },
-                ]);
-                if target != d.replicas {
-                    actions.push(Node::Button { id: "scale-apply".into(), label: format!("Scale to {target}"), primary: true });
-                    actions.push(Node::Button { id: "scale-reset".into(), label: "Reset".into(), primary: false });
-                }
-            }
             parts.push(Node::row(actions));
-            if let Some(ask) = open.ask {
-                let (question, button) = match ask {
-                    Ask::Redeploy if stateful => (format!("Redeploy {}? Its pods are replaced one at a time, the highest number first, each keeping its name and volume.", d.name), "Redeploy"),
-                    Ask::Redeploy => (format!("Redeploy {}? Its pods are replaced one by one, so it keeps serving while they start.", d.name), "Redeploy"),
-                    Ask::Scale(0) => (format!("Scale {} from {} to 0 pods? It stops serving until it is scaled up again.", d.name, d.replicas), "Scale to 0"),
-                    Ask::Scale(n) => (format!("Scale {} from {} to {n} pods?", d.name, d.replicas), "Scale"),
-                };
-                parts.push(Node::text(question, TextStyle::Title));
-                parts.push(Node::row(vec![Node::Button { id: "confirm".into(), label: button.into(), primary: true }, Node::Button { id: "cancel-ask".into(), label: "Cancel".into(), primary: false }]));
+            // The name, and beside it − and + that scale it at once; only 0 asks first.
+            parts.push(Node::row(vec![
+                Node::text(d.name.clone(), TextStyle::Title),
+                Node::text("Pods", TextStyle::Muted),
+                Node::Button { id: "scale-down".into(), label: "\u{2212}".into(), primary: false },
+                Node::text(d.replicas.to_string(), TextStyle::Title),
+                Node::Button { id: "scale-up".into(), label: "+".into(), primary: false },
+            ]));
+            if open.ask == Some(0) {
+                let text = format!("It runs {} now, and stops serving until it is scaled up again.", pod_count(d.replicas));
+                parts.push(Node::Confirm { id: "scale-confirm".into(), title: format!("Scale {} to 0 pods?", d.name), text, confirm: "Scale to 0".into() });
             }
-            parts.push(Node::text(d.name.clone(), TextStyle::Title));
-            // The counts and how it rolls out, one row to read or copy from.
-            let healthy = d.ready == d.replicas && d.available == d.replicas;
+            // How it rolls out, shown on the Conditions tab: the pods table has the counts.
+            let mut rollout = vec![d.strategy.clone()];
+            let more: &[(&str, &String)] = if stateful { &[("partition", &d.partition), ("pod order", &d.pod_policy), ("service", &d.service)] } else { &[("max surge", &d.surge), ("max unavailable", &d.unavailable)] };
+            rollout.extend(more.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| format!("{k} {v}")));
+            if !d.revision.is_empty() {
+                rollout.push(format!("revision {}", d.revision));
+            }
             let dash = |t: &str| if t.is_empty() { "\u{2014}".to_owned() } else { t.to_owned() };
-            let counts = [format!("{}/{}", d.ready, d.replicas), d.updated.to_string(), d.available.to_string(), d.strategy.clone()];
-            let (columns, rest): (&[&str], Vec<String>) = if stateful {
-                (&["Ready", "Up to date", "Available", "Strategy", "Partition", "Pod order", "Service", "Revision", "Age", "Namespace"], vec![dash(&d.partition), dash(&d.pod_policy), dash(&d.service)])
-            } else {
-                (&["Ready", "Up to date", "Available", "Strategy", "Max surge", "Max unavailable", "Revision", "Age", "Namespace"], vec![dash(&d.surge), dash(&d.unavailable)])
-            };
-            let summary = Row {
-                id: "summary".into(),
-                cells: counts.into_iter().chain(rest).chain([dash(&d.revision), pods::age(&d.created, now()), d.namespace.clone()]).collect(),
-                status: Some(if healthy { Status::Ok } else { Status::Warning }),
-            };
-            parts.push(Node::Table {
-                id: "summary".into(),
-                columns: columns.iter().map(|c| c.to_string()).collect(),
-                rows: vec![summary],
-                selected: None,
-                search: None,
-                checked: None,
-                copy: true,
-            });
             // The rest in tabs, the pods first: one part at a time, not one long page.
             let owned: Vec<Pod> = self.cl.pods.iter().filter(|p| d.owns(p)).cloned().collect();
             let port_count: usize = open.routes.iter().map(|r| r.ports.len()).sum();
@@ -1546,8 +1584,10 @@ mod extension {
                     let rows = d.claims.iter().map(|(name, size, class, modes)| Row { id: name.clone(), cells: vec![name.clone(), dash(size), dash(class), dash(modes)], status: None }).collect();
                     parts.push(copy_table("claims", &["Claim", "Size", "Storage class", "Access"], rows));
                 }
-                "conditions" if d.conditions.is_empty() => parts.push(hint("The cluster reports no conditions yet.")),
-                "conditions" => parts.push(copy_table("conditions", &["Type", "Status", "Reason", "Message"], d.condition_rows())),
+                "conditions" => {
+                    parts.push(hint(&rollout.join(" \u{b7} ")));
+                    parts.push(if d.conditions.is_empty() { hint("The cluster reports no conditions yet.") } else { copy_table("conditions", &["Type", "Status", "Reason", "Message"], d.condition_rows()) });
+                }
                 "yaml" => match &open.yaml {
                     Some(Ok(yaml)) => parts.push(Node::Log { text: yaml.clone(), lines: Vec::new(), columns: Vec::new(), follow: None, older: None }),
                     Some(Err(e)) => parts.push(Node::text(e.clone(), TextStyle::Error)),
@@ -1582,15 +1622,17 @@ mod extension {
                     if deploys && !self.cl.checked.is_empty() {
                         let n = self.cl.checked.len();
                         let names: Vec<&str> = self.cl.checked.iter().map(|id| id.split_once('/').map_or(id.as_str(), |(_, n)| n)).collect();
+                        parts.push(Node::row(vec![
+                            Node::text(format!("{n} selected"), TextStyle::Body),
+                            Node::Button { id: "redeploy-checked".into(), label: format!("Redeploy {n}"), primary: true },
+                            Node::Button { id: "clear-checked".into(), label: "Clear".into(), primary: false },
+                        ]));
                         if self.cl.ask_checked {
-                            parts.push(Node::text(format!("Redeploy {n} {}? Their pods are replaced one by one: {}.", label.to_lowercase(), names.join(", ")), TextStyle::Title));
-                            parts.push(Node::row(vec![Node::Button { id: "confirm-checked".into(), label: format!("Redeploy {n}"), primary: true }, Node::Button { id: "cancel-checked".into(), label: "Cancel".into(), primary: false }]));
-                        } else {
-                            parts.push(Node::row(vec![
-                                Node::text(format!("{n} selected"), TextStyle::Body),
-                                Node::Button { id: "redeploy-checked".into(), label: format!("Redeploy {n}"), primary: true },
-                                Node::Button { id: "clear-checked".into(), label: "Clear".into(), primary: false },
-                            ]));
+                            let (title, text) = match names.as_slice() {
+                                [one] => (format!("Redeploy {one}?"), "Its pods are replaced one by one.".to_owned()),
+                                _ => (format!("Redeploy {n} {}?", label.to_lowercase()), format!("Their pods are replaced one by one: {}.", names.join(", "))),
+                            };
+                            parts.push(Node::Confirm { id: "redeploy-confirm".into(), title, text, confirm: "Redeploy".into() });
                         }
                     }
                     parts.push(Node::Table {
@@ -1754,7 +1796,7 @@ mod extension {
         fn event(_view: String, id: String, value: String) {
             STATE.with_borrow_mut(|s| {
                 // A notice is about the last thing done; the next action clears it.
-                if id != "tick" && id != "dial" {
+                if id != "tick" && id != "dial" && id != "rollout" {
                     s.notice = None;
                 }
                 match id.as_str() {
@@ -1764,6 +1806,7 @@ mod extension {
                     },
                     "back" => s.list(),
                     "dial" => s.dial(),
+                    "rollout" => s.rollout_tick(),
                     "retry" if !s.cl.contexts.is_empty() => {
                         s.load_section();
                         if s.cl.section == LOGS {
@@ -1849,26 +1892,21 @@ mod extension {
                             o.yaml = yaml;
                         }
                     }
-                    "redeploy" => {
+                    "scale-confirm" if value == "yes" => s.change_deployment(),
+                    "scale-confirm" => {
                         if let Some(o) = &mut s.cl.deployment {
-                            o.ask = Some(Ask::Redeploy);
+                            o.ask = None;
                         }
                     }
-                    "confirm" => s.change_deployment(),
+                    // One pod more or less, sent at once; 0 waits for the dialog.
                     "scale-down" | "scale-up" => {
-                        if let Some(o) = &mut s.cl.deployment {
-                            let now = o.target.or(o.read.as_ref().ok().map(|d| d.replicas)).unwrap_or(0);
-                            o.target = Some(if id == "scale-up" { (now + 1).min(100) } else { now.saturating_sub(1) });
-                        }
-                    }
-                    "scale-reset" => {
-                        if let Some(o) = &mut s.cl.deployment {
-                            o.target = None;
-                        }
-                    }
-                    "scale-apply" => {
-                        if let Some(o) = &mut s.cl.deployment {
-                            o.ask = o.target.map(Ask::Scale);
+                        let now = s.cl.deployment.as_ref().and_then(|o| o.read.as_ref().ok()).map(|d| d.replicas);
+                        let want = now.map(|n| if id == "scale-up" { (n + 1).min(100) } else { n.saturating_sub(1) });
+                        if let (Some(o), Some(want)) = (&mut s.cl.deployment, want.filter(|w| Some(*w) != now)) {
+                            o.ask = Some(want);
+                            if want > 0 {
+                                s.change_deployment();
+                            }
                         }
                     }
                     // A tick toggles one deployment; the heading's, all or none.
@@ -1884,17 +1922,12 @@ mod extension {
                         s.cl.ask_checked = false;
                     }
                     "redeploy-checked" => s.cl.ask_checked = !s.cl.checked.is_empty(),
-                    "cancel-checked" => s.cl.ask_checked = false,
                     "clear-checked" => {
                         s.cl.checked.clear();
                         s.cl.ask_checked = false;
                     }
-                    "confirm-checked" if s.cl.ask_checked => s.redeploy_checked(),
-                    "cancel-ask" => {
-                        if let Some(o) = &mut s.cl.deployment {
-                            o.ask = None;
-                        }
-                    }
+                    "redeploy-confirm" if value == "yes" && s.cl.ask_checked => s.redeploy_checked(),
+                    "redeploy-confirm" => s.cl.ask_checked = false,
                     "pod" => {
                         let ns = s.tab().map(|t| t.namespace.clone()).unwrap_or_default();
                         if value == ALL_PODS { s.show_all(ns) } else { s.open_pod(&format!("{ns}/{value}"), false) }
