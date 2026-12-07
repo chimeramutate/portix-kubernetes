@@ -1530,30 +1530,19 @@ mod extension {
                 };
                 parts.push(Node::Confirm { id: "scale-confirm".into(), title: format!("Scale {} to {}?", d.name, pod_count(ask)), text, confirm: confirm.into() });
             }
-            parts.push(Node::text(d.name.clone(), TextStyle::Title));
-            // The counts and how it rolls out, one row to read or copy from.
-            let healthy = d.ready == d.replicas && d.available == d.replicas;
+            // The counts and how it rolls out, beside the name: the
+            // pods tab below has the rest, so no second table repeats them.
+            let mut facts = vec![format!("{}/{} ready", d.ready, d.replicas), format!("{} up to date", d.updated), format!("{} available", d.available)];
+            let mut rollout = vec![d.strategy.clone()];
+            let more: &[(&str, &String)] = if stateful { &[("partition", &d.partition), ("pod order", &d.pod_policy), ("service", &d.service)] } else { &[("max surge", &d.surge), ("max unavailable", &d.unavailable)] };
+            rollout.extend(more.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| format!("{k} {v}")));
+            facts.push(rollout.join(", "));
+            if !d.revision.is_empty() {
+                facts.push(format!("revision {}", d.revision));
+            }
+            facts.extend([format!("{} old", pods::age(&d.created, now())), d.namespace.clone()]);
+            parts.push(Node::row(vec![Node::text(d.name.clone(), TextStyle::Title), Node::text(facts.join(" \u{b7} "), TextStyle::Muted)]));
             let dash = |t: &str| if t.is_empty() { "\u{2014}".to_owned() } else { t.to_owned() };
-            let counts = [format!("{}/{}", d.ready, d.replicas), d.updated.to_string(), d.available.to_string(), d.strategy.clone()];
-            let (columns, rest): (&[&str], Vec<String>) = if stateful {
-                (&["Ready", "Up to date", "Available", "Strategy", "Partition", "Pod order", "Service", "Revision", "Age", "Namespace"], vec![dash(&d.partition), dash(&d.pod_policy), dash(&d.service)])
-            } else {
-                (&["Ready", "Up to date", "Available", "Strategy", "Max surge", "Max unavailable", "Revision", "Age", "Namespace"], vec![dash(&d.surge), dash(&d.unavailable)])
-            };
-            let summary = Row {
-                id: "summary".into(),
-                cells: counts.into_iter().chain(rest).chain([dash(&d.revision), pods::age(&d.created, now()), d.namespace.clone()]).collect(),
-                status: Some(if healthy { Status::Ok } else { Status::Warning }),
-            };
-            parts.push(Node::Table {
-                id: "summary".into(),
-                columns: columns.iter().map(|c| c.to_string()).collect(),
-                rows: vec![summary],
-                selected: None,
-                search: None,
-                checked: None,
-                copy: true,
-            });
             // The rest in tabs, the pods first: one part at a time, not one long page.
             let owned: Vec<Pod> = self.cl.pods.iter().filter(|p| d.owns(p)).cloned().collect();
             let port_count: usize = open.routes.iter().map(|r| r.ports.len()).sum();
