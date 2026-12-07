@@ -42,6 +42,9 @@ pub struct Deployment {
     pub pod_policy: String,
     pub partition: String,
     pub claims: Vec<(String, String, String, String)>,
+    /// Its last change is done: every pod is of the newest version and ready,
+    /// and no old one is left.
+    pub settled: bool,
 }
 
 /// A container of the pod template, in words.
@@ -106,7 +109,15 @@ pub fn parse(body: &str) -> Result<Deployment, String> {
     let pairs = |v: &Value| v.as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_owned())).collect()).unwrap_or_default();
     // A deployment's `strategy` is a statefulset's `updateStrategy`.
     let strategy = if d["spec"]["strategy"].is_null() { &d["spec"]["updateStrategy"] } else { &d["spec"]["strategy"] };
+    let (replicas, updated, ready) = (n(&["spec", "replicas"]), n(&["status", "updatedReplicas"]), n(&["status", "readyReplicas"]));
+    let kept_old = strategy["rollingUpdate"]["partition"].as_u64().unwrap_or(0);
+    let settled = n(&["status", "observedGeneration"]) >= n(&["metadata", "generation"])
+        && n(&["status", "replicas"]) == replicas
+        && updated + kept_old >= replicas
+        && ready == replicas
+        && n(&["status", "availableReplicas"]) == replicas;
     Ok(Deployment {
+        settled,
         kind: text(&d, &["kind"]),
         name: text(&d, &["metadata", "name"]),
         namespace: text(&d, &["metadata", "namespace"]),
@@ -254,6 +265,24 @@ mod tests {
         assert_eq!(rows[0].cells[2], "MinimumReplicasUnavailable");
         assert_eq!(rows[0].status, Some(Status::Warning));
         assert!(parse("nope").is_err());
+    }
+
+    #[test]
+    fn a_rollout_is_done_once_every_pod_is_new_and_ready() {
+        let at = |generation: u64, seen: u64, total: u64, updated: u64, ready: u64| {
+            format!(r#"{{"metadata":{{"name":"shop","generation":{generation}}},"spec":{{"replicas":3}},
+                "status":{{"observedGeneration":{seen},"replicas":{total},"updatedReplicas":{updated},"readyReplicas":{ready},"availableReplicas":{ready}}}}}"#)
+        };
+        assert!(parse(&at(2, 2, 3, 3, 3)).unwrap().settled);
+        assert!(!parse(&at(3, 2, 3, 3, 3)).unwrap().settled, "the restart is not seen by the cluster yet");
+        assert!(!parse(&at(3, 3, 4, 1, 3)).unwrap().settled, "old pods still run beside a new one");
+        assert!(!parse(&at(3, 3, 4, 3, 3)).unwrap().settled, "an old pod is still going away");
+        assert!(!parse(&at(3, 3, 3, 3, 2)).unwrap().settled, "a new pod is not ready yet");
+        // A statefulset with a partition keeps the pods below it old, by design.
+        let db = r#"{"kind":"StatefulSet","metadata":{"generation":2},"spec":{"replicas":3,"updateStrategy":{"type":"RollingUpdate","rollingUpdate":{"partition":1}}},
+            "status":{"observedGeneration":2,"replicas":3,"updatedReplicas":2,"readyReplicas":3,"availableReplicas":3}}"#;
+        assert!(parse(db).unwrap().settled);
+        assert!(!parse(SHOP).unwrap().settled);
     }
 
     #[test]

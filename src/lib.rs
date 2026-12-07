@@ -274,6 +274,18 @@ mod extension {
         checked: Vec<String>,
         /// The ticked deployments' redeploy, waiting to be confirmed.
         ask_checked: bool,
+        /// Deployments redeployed or scaled lately: their page or list refreshes
+        /// itself until each one's pods are all new and ready.
+        rolling: Option<Rolling>,
+    }
+
+    /// A change being rolled out, watched.
+    #[derive(Clone)]
+    struct Rolling {
+        kind: &'static str,
+        /// `namespace/name` of each.
+        ids: Vec<String>,
+        since: i64,
     }
 
     /// A deployment's page: what was read, its YAML when shown, and a change
@@ -303,6 +315,9 @@ mod extension {
 
     /// How long a section listed stays good to show again; Refresh asks anyway.
     const FRESH: i64 = 30;
+
+    /// How long a rollout is watched before the page stops refreshing itself.
+    const WATCH_ROLLOUT: i64 = 600;
 
     /// A section as it was listed, with when.
     struct Seen {
@@ -891,7 +906,11 @@ mod extension {
                 Ask::Redeploy => args.extend(["rollout", "restart", kind, &name]),
                 Ask::Scale(_) => args.extend(["scale", kind, &name, "--replicas", &count]),
             }
-            self.notice = Some(match (kubectl(&source, &args), ask) {
+            let ran = kubectl(&source, &args);
+            if ran.is_ok() {
+                self.cl.rolling = Some(Rolling { kind, ids: vec![id.clone()], since: now() });
+            }
+            self.notice = Some(match (ran, ask) {
                 (Ok(_), Ask::Redeploy) => format!("Redeployed {name}: its pods are replaced one by one."),
                 (Ok(_), Ask::Scale(n)) => format!("Scaled {name} to {n} pods."),
                 (Err(e), _) => e,
@@ -916,6 +935,10 @@ mod extension {
                 .collect();
             let answers = kubectl_all(&source, calls);
             let failed: Vec<String> = ids.iter().zip(&answers).filter_map(|(id, a)| a.as_ref().err().map(|e| format!("{id}: {e}"))).collect();
+            let started: Vec<String> = ids.iter().zip(&answers).filter(|(_, a)| a.is_ok()).map(|(id, _)| id.clone()).collect();
+            if !started.is_empty() {
+                self.cl.rolling = Some(Rolling { kind, ids: started, since: now() });
+            }
             self.notice = Some(match failed.len() {
                 0 => format!("Redeployed {} {kind}s: their pods are replaced one by one.", ids.len()),
                 n => format!("{n} of {} could not be redeployed. {}", ids.len(), failed.join(" · ")),
@@ -924,6 +947,49 @@ mod extension {
             self.cl.pods_seen.clear();
             self.cl.pods_of.clear();
             self.load_section();
+        }
+
+        /// The rollout being watched, when the page shown is about it: the
+        /// deployment's own page, or the list it was ticked in.
+        fn rolling_here(&self) -> Option<&Rolling> {
+            let r = self.cl.rolling.as_ref()?;
+            let here = match &self.cl.deployment {
+                Some(o) => r.ids.contains(&o.id),
+                None => workload(&self.cl.section) == Some(r.kind),
+            };
+            here.then_some(r)
+        }
+
+        /// Every 2 seconds while a rollout shows: the page read again, and
+        /// the watch ends once every pod is new and ready.
+        fn rollout_tick(&mut self) {
+            let Some(r) = self.rolling_here().cloned() else { return };
+            let names = r.ids.iter().map(|id| id.split_once('/').map_or(id.as_str(), |(_, n)| n)).collect::<Vec<_>>().join(", ");
+            if now() - r.since > WATCH_ROLLOUT {
+                self.cl.rolling = None;
+                self.notice = Some(format!("{names} is still rolling out after {} minutes. Refresh to see how it goes.", WATCH_ROLLOUT / 60));
+                return;
+            }
+            self.cl.pods_seen.clear();
+            self.cl.pods_of.clear();
+            let settled = match self.cl.deployment.as_ref().map(|o| (o.kind, o.id.clone())) {
+                Some((kind, id)) => {
+                    self.open_deployment(kind, &id);
+                    self.cl.deployment.as_ref().is_some_and(|o| o.read.as_ref().is_ok_and(|d| d.settled))
+                }
+                None => {
+                    let (source, ctx) = (self.source(), self.context());
+                    let calls = r.ids.iter().filter_map(|id| id.split_once('/')).map(|(ns, name)| ["--context", &ctx, "--namespace", ns, "get", r.kind, name, "-o", "json"].map(String::from).to_vec()).collect();
+                    let settled = kubectl_all(&source, calls).iter().all(|a| a.as_ref().ok().and_then(|b| deployments::parse(b).ok()).is_some_and(|d| d.settled));
+                    self.cl.seen.retain(|(section, _), _| workload(section).is_none());
+                    self.load_section();
+                    settled
+                }
+            };
+            if settled {
+                self.cl.rolling = None;
+                self.notice = Some(format!("Rolled out {names}: every pod is new and ready."));
+            }
         }
 
         fn open_section(&mut self, section: &str) {
@@ -1264,7 +1330,7 @@ mod extension {
         fn notice(&self, parts: &mut Vec<Node>) {
             if let Some(n) = &self.notice {
                 // Done messages read quietly; anything else is why something failed.
-                let done = ["Saved ", "Removed ", "Logged in again", "Redeployed ", "Scaled "].iter().any(|d| n.starts_with(d));
+                let done = ["Saved ", "Removed ", "Logged in again", "Redeployed ", "Scaled ", "Rolled out "].iter().any(|d| n.starts_with(d));
                 parts.push(Node::text(n.clone(), if done { TextStyle::Muted } else { TextStyle::Error }));
             }
         }
@@ -1382,6 +1448,10 @@ mod extension {
                 LOGS => self.logs_view(&mut parts),
                 _ if self.cl.deployment.is_some() => self.deployment_view(&mut parts),
                 _ => self.listing_view(&mut parts),
+            }
+            if self.rolling_here().is_some() {
+                parts.insert(1.min(parts.len()), Node::text("Rolling out: this page updates every 2 seconds until every pod is new and ready.", TextStyle::Muted));
+                parts.push(Node::Refresh { event: "rollout".into() });
             }
             parts
         }
@@ -1754,7 +1824,7 @@ mod extension {
         fn event(_view: String, id: String, value: String) {
             STATE.with_borrow_mut(|s| {
                 // A notice is about the last thing done; the next action clears it.
-                if id != "tick" && id != "dial" {
+                if id != "tick" && id != "dial" && id != "rollout" {
                     s.notice = None;
                 }
                 match id.as_str() {
@@ -1764,6 +1834,7 @@ mod extension {
                     },
                     "back" => s.list(),
                     "dial" => s.dial(),
+                    "rollout" => s.rollout_tick(),
                     "retry" if !s.cl.contexts.is_empty() => {
                         s.load_section();
                         if s.cl.section == LOGS {
