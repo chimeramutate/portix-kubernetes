@@ -1438,7 +1438,6 @@ mod extension {
         /// The right side: the section open.
         fn main(&self) -> Vec<Node> {
             let mut parts = Vec::new();
-            self.notice(&mut parts);
             if self.expired() {
                 parts.push(Node::Empty { title: "The Rancher login has expired".into(), text: "Type the password again to get a new token.".into() });
                 parts.push(Node::Form { id: "relogin".into(), fields: vec![Field { name: "password".into(), label: "Password".into(), placeholder: String::new(), secret: true }], submit: "Log in again".into() });
@@ -1449,10 +1448,20 @@ mod extension {
                 _ if self.cl.deployment.is_some() => self.deployment_view(&mut parts),
                 _ => self.listing_view(&mut parts),
             }
+            // What was just done goes under the page's first row of buttons, never
+            // above it: buttons that jump down as it shows get the wrong click.
+            let mut said = Vec::new();
+            self.notice(&mut said);
             if self.rolling_here().is_some() {
-                parts.insert(1.min(parts.len()), Node::text("Rolling out: this page updates every 2 seconds until every pod is new and ready.", TextStyle::Muted));
-                parts.push(Node::Refresh { event: "rollout".into() });
+                let rolling = "Updating until every pod is new and ready.";
+                match said.first_mut() {
+                    Some(Node::Text { text, style: TextStyle::Muted }) => *text = format!("{text} {rolling}"),
+                    _ => said.push(Node::text(rolling, TextStyle::Muted)),
+                }
+                said.push(Node::Refresh { event: "rollout".into() });
             }
+            let at = parts.iter().position(|n| matches!(n, Node::Row { .. })).map_or(0, |i| i + 1);
+            parts.splice(at..at, said);
             parts
         }
 
