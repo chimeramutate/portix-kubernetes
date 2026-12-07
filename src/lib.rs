@@ -1530,18 +1530,14 @@ mod extension {
                 };
                 parts.push(Node::Confirm { id: "scale-confirm".into(), title: format!("Scale {} to {}?", d.name, pod_count(ask)), text, confirm: confirm.into() });
             }
-            // The counts and how it rolls out, beside the name: the
-            // pods tab below has the rest, so no second table repeats them.
-            let mut facts = vec![format!("{}/{} ready", d.ready, d.replicas), format!("{} up to date", d.updated), format!("{} available", d.available)];
+            parts.push(Node::text(d.name.clone(), TextStyle::Title));
+            // How it rolls out, shown on the Conditions tab: the pods table has the counts.
             let mut rollout = vec![d.strategy.clone()];
             let more: &[(&str, &String)] = if stateful { &[("partition", &d.partition), ("pod order", &d.pod_policy), ("service", &d.service)] } else { &[("max surge", &d.surge), ("max unavailable", &d.unavailable)] };
             rollout.extend(more.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| format!("{k} {v}")));
-            facts.push(rollout.join(", "));
             if !d.revision.is_empty() {
-                facts.push(format!("revision {}", d.revision));
+                rollout.push(format!("revision {}", d.revision));
             }
-            facts.extend([format!("{} old", pods::age(&d.created, now())), d.namespace.clone()]);
-            parts.push(Node::row(vec![Node::text(d.name.clone(), TextStyle::Title), Node::text(facts.join(" \u{b7} "), TextStyle::Muted)]));
             let dash = |t: &str| if t.is_empty() { "\u{2014}".to_owned() } else { t.to_owned() };
             // The rest in tabs, the pods first: one part at a time, not one long page.
             let owned: Vec<Pod> = self.cl.pods.iter().filter(|p| d.owns(p)).cloned().collect();
@@ -1601,8 +1597,10 @@ mod extension {
                     let rows = d.claims.iter().map(|(name, size, class, modes)| Row { id: name.clone(), cells: vec![name.clone(), dash(size), dash(class), dash(modes)], status: None }).collect();
                     parts.push(copy_table("claims", &["Claim", "Size", "Storage class", "Access"], rows));
                 }
-                "conditions" if d.conditions.is_empty() => parts.push(hint("The cluster reports no conditions yet.")),
-                "conditions" => parts.push(copy_table("conditions", &["Type", "Status", "Reason", "Message"], d.condition_rows())),
+                "conditions" => {
+                    parts.push(hint(&rollout.join(" \u{b7} ")));
+                    parts.push(if d.conditions.is_empty() { hint("The cluster reports no conditions yet.") } else { copy_table("conditions", &["Type", "Status", "Reason", "Message"], d.condition_rows()) });
+                }
                 "yaml" => match &open.yaml {
                     Some(Ok(yaml)) => parts.push(Node::Log { text: yaml.clone(), lines: Vec::new(), columns: Vec::new(), follow: None, older: None }),
                     Some(Err(e)) => parts.push(Node::text(e.clone(), TextStyle::Error)),
