@@ -1694,8 +1694,10 @@ mod extension {
             let shown = tab.logs.as_ref().and_then(|l| l.as_ref().ok()).map_or(0, Vec::len);
             if range && shown >= logs::KEEP && logs::range_end(tab.to.as_deref(), now()).is_some() {
                 parts.push(Node::text(format!("Showing the first {} lines from the start. Pick a later start to see more.", logs::KEEP), TextStyle::Muted));
-            } else if shown >= logs::KEEP {
-                parts.push(Node::text(format!("Showing the newest {} lines. Pick an absolute range for earlier ones.", logs::KEEP), TextStyle::Muted));
+            } else if let (false, Some(Ok(lines))) = (range, &tab.logs)
+                && let Some(note) = logs::reach_note(lines, &tab.window, tab.more, now())
+            {
+                parts.push(Node::text(note, TextStyle::Muted));
             }
             parts.push(match &tab.logs {
                 None => Node::text("Pick a time range.", TextStyle::Muted),

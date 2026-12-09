@@ -48,6 +48,39 @@ pub fn window_secs(window: &str) -> Option<i64> {
     }
 }
 
+/// How long ago, said short: "40 min", "1 h 42 min", "2 days 3 h".
+pub fn ago(secs: i64) -> String {
+    let (d, h, m) = (secs / 86400, secs % 86400 / 3600, secs % 3600 / 60);
+    match (d, h, m) {
+        (0, 0, 0) => "under a minute".into(),
+        (0, 0, m) => format!("{m} min"),
+        (0, h, 0) => format!("{h} h"),
+        (0, h, m) => format!("{h} h {m} min"),
+        (1, 0, _) => "1 day".into(),
+        (1, h, _) => format!("1 day {h} h"),
+        (d, 0, _) => format!("{d} days"),
+        (d, h, _) => format!("{d} days {h} h"),
+    }
+}
+
+/// What the log says above its lines when they do not reach as far back as
+/// the range asked: lines come [`LINES`] at a time, so on a busy pod "Last
+/// 7 days" may show only the last hour until older lines are loaded.
+pub fn reach_note(lines: &[String], window: &str, more: bool, now: i64) -> Option<String> {
+    let oldest = lines.iter().find_map(|l| time_of(l)).and_then(utc_secs)?;
+    let back = ago((now - oldest).max(0));
+    if lines.len() >= KEEP {
+        return Some(format!("Showing the newest {KEEP} lines, back {back}. Pick an absolute range for earlier ones."));
+    }
+    let span = window_secs(window);
+    // Fewer than a full load: the pod wrote no more. Or it reaches the start already.
+    if !more || lines.len() < LINES || span.is_some_and(|w| now - oldest >= w - 60) {
+        return None;
+    }
+    let of = span.map(|_| format!(" of the {}", window.to_lowercase())).unwrap_or_default();
+    Some(format!("These {} lines go back {back}{of}. Scroll to the top for older ones.", lines.len()))
+}
+
 /// A range's end, in seconds since 1970, when it is in the past: kubectl
 /// cannot stop at a time, so such a range is read from its start. An end
 /// within [`NOW_SLACK`] seconds of `now`, or later, is none: the range is
@@ -446,6 +479,19 @@ pub fn no_pods(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_log_says_how_far_back_it_goes() {
+        assert_eq!((ago(30), ago(40 * 60), ago(3600), ago(6120), ago(86400 + 7200), ago(3 * 86400)), ("under a minute".into(), "40 min".into(), "1 h".into(), "1 h 42 min".into(), "1 day 2 h".into(), "3 days".into()));
+        let now = 1_796_830_000;
+        let lines = |n: usize, back: i64| (0..n).map(|i| format!("{} line {i}", rfc3339(now - back + i as i64))).collect::<Vec<_>>();
+        assert_eq!(reach_note(&lines(LINES, 6120), "Last 7 days", true, now).as_deref(), Some("These 2000 lines go back 1 h 42 min of the last 7 days. Scroll to the top for older ones."));
+        assert_eq!(reach_note(&lines(LINES, 6120), "Newest 2000 lines", true, now).as_deref(), Some("These 2000 lines go back 1 h 42 min. Scroll to the top for older ones."));
+        assert_eq!(reach_note(&lines(LINES, 15 * 60), "Last 15 minutes", true, now), None, "the whole range is shown");
+        assert_eq!(reach_note(&lines(120, 6120), "Last 7 days", true, now), None, "the pod wrote no more");
+        assert_eq!(reach_note(&lines(LINES, 6120), "Last 7 days", false, now), None, "nothing older to load");
+        assert!(reach_note(&lines(KEEP, 90_000), "Last 7 days", true, now).unwrap().starts_with("Showing the newest 10000 lines, back 1 day 1 h."));
+    }
 
     #[test]
     fn a_huge_line_is_kept_clipped() {
