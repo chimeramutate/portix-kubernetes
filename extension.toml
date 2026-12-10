@@ -1,6 +1,6 @@
 id = "kubernetes"
 name = "Kubernetes"
-version = "0.1.10"
+version = "0.1.11"
 schema_version = 1
 # A page that refreshes itself while a rollout goes on needs Portix 0.1.9.
 min_portix = "0.1.9"
