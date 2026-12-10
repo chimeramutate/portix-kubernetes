@@ -771,6 +771,11 @@ mod extension {
             Ok(())
         }
 
+        /// The pods of `ns` were listed within [`FRESH`] seconds.
+        fn pods_fresh(&self, ns: &str) -> bool {
+            self.cl.pods_of == ns && [ns, ALL].iter().filter_map(|k| self.cl.pods_seen.get(*k)).any(|(at, _)| now() - at < FRESH)
+        }
+
         fn keep_pods(&mut self, namespace: &str, pods: Vec<Pod>) {
             self.cl.pods_seen.insert(namespace.to_owned(), (now(), pods.clone()));
             self.cl.pods = pods;
@@ -1088,8 +1093,7 @@ mod extension {
 
         /// kubectl logs for a tab, with `window`, in time order.
         /// With a range's end, `until`, the oldest lines up to it.
-        /// With `list`, kubectl's arguments for one more call made in the first wave, and its answer.
-        fn logs_since(&self, tab: &LogTab, window: &[String], until: Option<i64>, list: Option<Vec<String>>) -> (Result<String, String>, Option<Result<String, String>>) {
+        fn logs_since(&self, tab: &LogTab, window: &[String], until: Option<i64>) -> Result<String, String> {
             let (source, ctx) = (self.source(), self.context());
             // Every pod: each on its own, all at once, when the pods are known.
             if tab.pod.is_none() && self.cl.pods_of == tab.namespace {
@@ -1105,46 +1109,39 @@ mod extension {
                 // A pod that cannot give its log (still starting) is left out, as --ignore-errors does.
                 // Eight pods at a time, keeping only the newest lines between, so many
                 // pods' whole logs are never held at once.
-                let (mut kept, mut error, mut listed) = (String::new(), None, None);
-                let mut list = list;
+                let (mut kept, mut error) = (String::new(), None);
                 for chunk in calls.chunks(8) {
-                    let mut wave = chunk.to_vec();
-                    wave.extend(list.take());
-                    let mut answers = kubectl_all(&source, wave);
-                    if answers.len() > chunk.len() {
-                        listed = answers.pop();
-                    }
+                    let answers = kubectl_all(&source, chunk.to_vec());
                     error = error.or_else(|| answers.iter().find_map(|a| a.as_ref().err()).cloned());
                     let texts: Vec<&str> = std::iter::once(kept.as_str()).chain(answers.iter().filter_map(|a| a.as_ref().ok()).map(String::as_str)).collect();
                     kept = logs::pick(&texts, until);
                 }
-                if let Some(list) = list {
-                    listed = kubectl_all(&source, vec![list]).pop();
-                }
-                let got = match error {
+                return match error {
                     Some(e) if kept.trim().is_empty() => Err(e),
                     _ => Ok(kept),
                 };
-                return (got, listed);
             }
             let mut args = vec!["--context", &ctx, "--namespace", &tab.namespace, "logs"];
             match &tab.pod {
                 Some(pod) => {
-                    let Some(container) = &tab.container else { return (Err("This pod has no container.".into()), None) };
+                    let Some(container) = &tab.container else { return Err("This pod has no container.".into()) };
                     args.extend([pod.as_str(), "--container", container, "--timestamps"]);
                 }
                 None => args.extend(logs::ALL_PODS_ARGS),
             }
             args.extend(window.iter().map(String::as_str));
-            let mut wave = vec![args.iter().map(|a| a.to_string()).collect::<Vec<_>>()];
-            wave.extend(list);
-            let mut answers = kubectl_all(&source, wave).into_iter();
-            let got = answers.next().unwrap_or_else(|| Err("kubectl gave no answer.".into()));
-            (got.map(|t| if logs::no_pods(&t) { String::new() } else { logs::pick(&[&t], until) }), answers.next())
+            let got = kubectl_all(&source, vec![args.iter().map(|a| a.to_string()).collect()]).pop().unwrap_or_else(|| Err("kubectl gave no answer.".into()));
+            got.map(|t| if logs::no_pods(&t) { String::new() } else { logs::pick(&[&t], until) })
         }
 
         /// The tab's log again, from the time chosen.
         fn load_logs(&mut self) {
+            let Some(ns) = self.tab().map(|t| t.namespace.clone()) else { return };
+            // A pod restarted or replaced since the list was read is read too.
+            if self.cl.relist || !self.pods_fresh(&ns) {
+                let _ = self.load_pods(&ns);
+                self.cl.relist = false;
+            }
             let Some(tab) = self.tab() else { return };
             let range = tab.window == logs::ABSOLUTE;
             let loaded = if range && tab.from.is_none() {
@@ -1152,17 +1149,7 @@ mod extension {
             } else {
                 let until = logs::range_end(tab.to.as_deref().filter(|_| range), now());
                 let window = logs::window_args(&tab.window, tab.from.as_deref(), until);
-                let list = self.cl.relist.then(|| {
-                    let mut a = vec!["--context".to_owned(), self.context()];
-                    a.extend(resources::args("pods", &tab.namespace));
-                    a
-                });
-                let ns = tab.namespace.clone();
-                let (got, listed) = self.logs_since(tab, &window, until, list);
-                self.cl.relist = false;
-                if let Some(pods) = listed.and_then(|b| b.ok()).and_then(|b| pods::parse_pods(&b).ok()) {
-                    self.keep_pods(&ns, pods);
-                }
+                let got = self.logs_since(tab, &window, until);
                 Some(got.map(|text| {
                     let mut lines = Vec::new();
                     logs::merge(&mut lines, &text);
@@ -1185,13 +1172,23 @@ mod extension {
 
         /// A live log's tick: the lines since the newest one shown.
         fn follow(&mut self) {
+            let Some((ns, pod)) = self.tab().map(|t| (t.namespace.clone(), t.pod.clone())) else { return };
+            // New pods join "All pods"; a pod replaced by a new one stops here.
+            if !self.pods_fresh(&ns) && self.load_pods(&ns).is_ok() {
+                if let Some(pod) = pod.filter(|p| !self.cl.pods.iter().any(|q| &q.name == p)) {
+                    if let Some(t) = self.tab_mut() {
+                        t.live = false;
+                    }
+                    return self.notice = Some(format!("{pod} is gone, maybe restarted as a new pod. Pick it in Pod to follow its log."));
+                }
+            }
             let Some(tab) = self.tab() else { return };
             let Some(Ok(lines)) = &tab.logs else { return };
             let window: Vec<String> = match logs::last_time(lines) {
                 Some(t) => vec!["--since-time".into(), t.into(), "--tail".into(), logs::LINES_ARG.into()],
                 None => vec!["--since".into(), "5s".into(), "--tail".into(), logs::LINES_ARG.into()],
             };
-            let (got, _) = self.logs_since(tab, &window, None, None);
+            let got = self.logs_since(tab, &window, None);
             let Some(t) = self.tab_mut() else { return };
             match got {
                 Ok(text) => {
@@ -1223,7 +1220,7 @@ mod extension {
                 reached = start.is_some_and(|s| at <= s);
                 let window = vec!["--since-time".into(), since, "--limit-bytes".into(), logs::LIMIT_ARG.into()];
                 let Some(tab) = self.tab() else { return };
-                match self.logs_since(tab, &window, None, None).0 {
+                match self.logs_since(tab, &window, None) {
                     Ok(text) => got = logs::older(&[&text], &oldest),
                     Err(e) => return self.notice = Some(format!("Could not read older lines: {e}")),
                 }
@@ -1812,6 +1809,7 @@ mod extension {
                     "retry" if !s.cl.contexts.is_empty() => {
                         s.load_section();
                         if s.cl.section == LOGS {
+                            s.cl.relist = true;
                             s.load_logs();
                         }
                     }
@@ -1831,6 +1829,7 @@ mod extension {
                         }
                         s.load_section();
                         if s.cl.section == LOGS {
+                            s.cl.relist = true;
                             s.load_logs();
                         }
                     }
