@@ -33,15 +33,15 @@ args = ["config", "current-context"]
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
-args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--tail", "2000"]
+args = ["--context", "*", "--namespace", "*", "logs", "?", "--container", "*", "--timestamps", "--tail", "2000"]
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
-args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since", "*", "--tail", "2000"]
+args = ["--context", "*", "--namespace", "*", "logs", "?", "--container", "*", "--timestamps", "--since", "*", "--tail", "2000"]
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
-args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since-time", "*", "--tail|--limit-bytes", "2000|4000000"]
+args = ["--context", "*", "--namespace", "*", "logs", "?", "--container", "*", "--timestamps", "--since-time", "*", "--tail|--limit-bytes", "2000|4000000"]
 
 [[capabilities]]
 kind = "process:exec"
@@ -56,15 +56,15 @@ args = ["--kubeconfig", "*", "config", "current-context"]
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
-args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--tail", "2000"]
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "?", "--container", "*", "--timestamps", "--tail", "2000"]
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
-args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since", "*", "--tail", "2000"]
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "?", "--container", "*", "--timestamps", "--since", "*", "--tail", "2000"]
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
-args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since-time", "*", "--tail|--limit-bytes", "2000|4000000"]
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "?", "--container", "*", "--timestamps", "--since-time", "*", "--tail|--limit-bytes", "2000|4000000"]
 
 # Every pod of a namespace at once: the selector matches any pod (none
 # has the label portix-any=x), and each line names its pod and container.
@@ -102,22 +102,22 @@ args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "--se
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
-args = ["--context", "*", "--namespace", "*", "logs", "*", "--all-containers", "--prefix", "--timestamps", "--tail", "2000"]
+args = ["--context", "*", "--namespace", "*", "logs", "?", "--all-containers", "--prefix", "--timestamps", "--tail", "2000"]
 
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
-args = ["--context", "*", "--namespace", "*", "logs", "*", "--all-containers", "--prefix", "--timestamps", "--since|--since-time", "*", "--tail|--limit-bytes", "2000|4000000"]
+args = ["--context", "*", "--namespace", "*", "logs", "?", "--all-containers", "--prefix", "--timestamps", "--since|--since-time", "*", "--tail|--limit-bytes", "2000|4000000"]
 
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
-args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "*", "--all-containers", "--prefix", "--timestamps", "--tail", "2000"]
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "?", "--all-containers", "--prefix", "--timestamps", "--tail", "2000"]
 
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
-args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "*", "--all-containers", "--prefix", "--timestamps", "--since|--since-time", "*", "--tail|--limit-bytes", "2000|4000000"]
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "logs", "?", "--all-containers", "--prefix", "--timestamps", "--since|--since-time", "*", "--tail|--limit-bytes", "2000|4000000"]
 
 # Connecting: kubectl is there, and the cluster answers within 10 s.
 [[capabilities]]
@@ -185,17 +185,17 @@ args = ["config", "current-context"]
 [[capabilities]]
 kind = "ssh:exec"
 command = "kubectl"
-args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--tail", "2000"]
+args = ["--context", "*", "--namespace", "*", "logs", "?", "--container", "*", "--timestamps", "--tail", "2000"]
 
 [[capabilities]]
 kind = "ssh:exec"
 command = "kubectl"
-args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since", "*", "--tail", "2000"]
+args = ["--context", "*", "--namespace", "*", "logs", "?", "--container", "*", "--timestamps", "--since", "*", "--tail", "2000"]
 
 [[capabilities]]
 kind = "ssh:exec"
 command = "kubectl"
-args = ["--context", "*", "--namespace", "*", "logs", "*", "--container", "*", "--timestamps", "--since-time", "*", "--tail|--limit-bytes", "2000|4000000"]
+args = ["--context", "*", "--namespace", "*", "logs", "?", "--container", "*", "--timestamps", "--since-time", "*", "--tail|--limit-bytes", "2000|4000000"]
 
 [[capabilities]]
 kind = "ssh:exec"
@@ -215,12 +215,12 @@ args = ["--context", "*", "--namespace", "*", "logs", "--selector", "portix-any!
 [[capabilities]]
 kind = "ssh:exec"
 command = "kubectl"
-args = ["--context", "*", "--namespace", "*", "logs", "*", "--all-containers", "--prefix", "--timestamps", "--tail", "2000"]
+args = ["--context", "*", "--namespace", "*", "logs", "?", "--all-containers", "--prefix", "--timestamps", "--tail", "2000"]
 
 [[capabilities]]
 kind = "ssh:exec"
 command = "kubectl"
-args = ["--context", "*", "--namespace", "*", "logs", "*", "--all-containers", "--prefix", "--timestamps", "--since|--since-time", "*", "--tail|--limit-bytes", "2000|4000000"]
+args = ["--context", "*", "--namespace", "*", "logs", "?", "--all-containers", "--prefix", "--timestamps", "--since|--since-time", "*", "--tail|--limit-bytes", "2000|4000000"]
 
 # Listing what the cluster browser shows: one kind at a time, in a
 # namespace or in all of them (`a|b|c` is exactly one of those words).
@@ -308,44 +308,44 @@ args = ["--context", "*", "get", "secrets", "--all-namespaces", "-o", "custom-co
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
-args = ["--context", "*", "--namespace", "*", "get", "deployment|statefulset", "*", "-o", "json|yaml"]
+args = ["--context", "*", "--namespace", "*", "get", "deployment|statefulset", "?", "-o", "json|yaml"]
 
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
-args = ["--context", "*", "--namespace", "*", "rollout", "restart", "deployment|statefulset", "*"]
+args = ["--context", "*", "--namespace", "*", "rollout", "restart", "deployment|statefulset", "?"]
 
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
-args = ["--context", "*", "--namespace", "*", "scale", "deployment|statefulset", "*", "--replicas", "*"]
+args = ["--context", "*", "--namespace", "*", "scale", "deployment|statefulset", "?", "--replicas", "?"]
 
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
-args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "get", "deployment|statefulset", "*", "-o", "json|yaml"]
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "get", "deployment|statefulset", "?", "-o", "json|yaml"]
 
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
-args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "rollout", "restart", "deployment|statefulset", "*"]
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "rollout", "restart", "deployment|statefulset", "?"]
 
 [[capabilities]]
 kind = "process:exec"
 command = "kubectl"
-args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "scale", "deployment|statefulset", "*", "--replicas", "*"]
+args = ["--kubeconfig", "*", "--context", "*", "--namespace", "*", "scale", "deployment|statefulset", "?", "--replicas", "?"]
 
 [[capabilities]]
 kind = "ssh:exec"
 command = "kubectl"
-args = ["--context", "*", "--namespace", "*", "get", "deployment|statefulset", "*", "-o", "json|yaml"]
+args = ["--context", "*", "--namespace", "*", "get", "deployment|statefulset", "?", "-o", "json|yaml"]
 
 [[capabilities]]
 kind = "ssh:exec"
 command = "kubectl"
-args = ["--context", "*", "--namespace", "*", "rollout", "restart", "deployment|statefulset", "*"]
+args = ["--context", "*", "--namespace", "*", "rollout", "restart", "deployment|statefulset", "?"]
 
 [[capabilities]]
 kind = "ssh:exec"
 command = "kubectl"
-args = ["--context", "*", "--namespace", "*", "scale", "deployment|statefulset", "*", "--replicas", "*"]
+args = ["--context", "*", "--namespace", "*", "scale", "deployment|statefulset", "?", "--replicas", "?"]
