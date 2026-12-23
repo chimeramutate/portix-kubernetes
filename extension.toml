@@ -1,6 +1,6 @@
 id = "kubernetes"
 name = "Kubernetes"
-version = "0.1.12"
+version = "0.1.13"
 schema_version = 1
 # A page that refreshes itself while a rollout goes on needs Portix 0.1.9.
 # The new-connection card is drawn with primitive nodes from Portix 0.1.26.
