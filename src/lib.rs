@@ -14,6 +14,7 @@ mod deployments;
 mod resources;
 mod profiles;
 mod hotbar;
+mod parts;
 
 /// What kubectl said went wrong, short enough to read: its own message,
 /// without the client library's log lines (`E1203 23:14:24.204709 …
@@ -67,7 +68,8 @@ mod extension {
 
     use portix_extension::guest::portix::extension::{files as private_files, process, ssh, storage};
     use portix_extension::guest::{Guest, export_extension};
-    use portix_extension::ui::{Card, Field, Node, Row, Status, Step, StepState, Tab, TextStyle};
+    use crate::parts::{BoxExt, boxed, heading, label, muted};
+    use portix_extension::ui::{Card, Direction, Field, Hover, Key, Node, Place, Row, Status, Step, StepState, Style, Tab, TextSize, TextStyle, Token};
     use crate::resources::{self, ALL, LOGS, OVERVIEW};
 
     use crate::pods::{self, Pod};
@@ -1262,7 +1264,7 @@ mod extension {
             };
             if kind == Kind::File {
                 match contexts_of(&Source::File(profile.target.clone())) {
-                    Ok(c) if c.is_empty() => return self.notice = Some("kubectl found no contexts in this file.".into()),
+                    Ok(c) if c.is_empty() => return self.notice = Some(format!("{} has no contexts: is it a kubeconfig file?", files::short(&profile.target))),
                     Ok(_) => {}
                     Err(e) => return self.notice = Some(format!("kubectl could not read this file: {e}")),
                 }
@@ -1323,19 +1325,23 @@ mod extension {
 
         /// The servers to pick from, like Portix's SSH profiles.
         fn pick(&self) -> Node {
+            // The page is titled Kubernetes already. The form opens in a panel at
+            // the right, as Portix's own profile form does; the list stays put.
             let mut parts = Vec::new();
-            self.notice(&mut parts);
-            if let Some(form) = &self.form {
-                parts.extend(self.form(form));
-                return Node::column(parts);
+            if self.form.is_none() {
+                self.notice(&mut parts);
             }
-            parts.push(Node::row(vec![Node::text("Kubernetes", TextStyle::Title), Node::Button { id: "new".into(), label: "New connection".into(), primary: false }]));
+            parts.push(Node::row(vec![Node::Button { id: "new".into(), label: "New connection".into(), primary: false }]));
             let mut cards = vec![Card { id: "local".into(), title: profiles::LOCAL.into(), subtitle: "Your kubeconfig".into(), badge: "Local".into() }];
             cards.extend(self.servers.iter().map(|(id, name, group)| Card { id: format!("ssh:{id}"), title: name.clone(), subtitle: group.clone(), badge: "SSH".into() }));
             cards.extend(self.profiles.iter().map(|p| Card {
                 id: format!("conn:{}", p.name),
                 title: p.name.clone(),
-                subtitle: String::new(),
+                // The file's name or Rancher's address: which one it is, at a glance.
+                subtitle: match p.kind {
+                    Kind::File => files::short(&p.target).to_owned(),
+                    Kind::Rancher => p.target.trim_start_matches("https://").trim_end_matches('/').to_owned(),
+                },
                 badge: match p.kind {
                     Kind::File => "Kubeconfig".into(),
                     Kind::Rancher => "Rancher".into(),
@@ -1345,7 +1351,10 @@ mod extension {
             if self.servers.is_empty() {
                 parts.push(Node::text("To use kubectl on a server, open its SSH profile, then Advanced, and tick “Kubernetes may run its commands here”.", TextStyle::Muted));
             }
-            Node::column(parts)
+            match &self.form {
+                Some(form) => Node::Aside { id: "new-panel".into(), main: parts, side: vec![self.form(form)], open: true, toggle: Some("new-panel".into()), tip: Some("New connection".into()), icon: None },
+                None => Node::column(parts),
+            }
         }
 
         /// A connection that failed: how far it got, and what to do.
@@ -1358,7 +1367,7 @@ mod extension {
             let why = steps.iter().find(|s| s.state == StepState::Failed).map(|s| s.detail.clone()).unwrap_or_default();
             if self.saved_profile().is_some_and(|p| p.kind == Kind::Rancher) && sources::expired(&why) {
                 parts.push(Node::Empty { title: "The Rancher login has expired".into(), text: "Type the password again to get a new token.".into() });
-                parts.push(Node::Form { id: "relogin".into(), fields: vec![Field { name: "password".into(), label: "Password".into(), placeholder: String::new(), secret: true }], submit: "Log in again".into() });
+                parts.push(Node::Form { id: "relogin".into(), fields: vec![Field { name: "password".into(), label: "Password".into(), placeholder: String::new(), secret: true, ..Default::default() }], submit: "Log in again".into(), inline: false, change: None });
             }
             let mut buttons = vec![Node::Button { id: "retry".into(), label: "Try again".into(), primary: true }, Node::Button { id: "back".into(), label: "Back to servers".into(), primary: false }];
             if self.saved_profile().is_some() {
@@ -1376,8 +1385,8 @@ mod extension {
             let mut parts = vec![
                 Node::row(vec![Node::Button { id: "back".into(), label: "← Servers".into(), primary: false }, Node::Button { id: "refresh".into(), label: "Refresh".into(), primary: false }]),
                 Node::text(name, TextStyle::Title),
-                Node::Select { id: "context".into(), label: "Context".into(), options: self.cl.contexts.iter().map(|c| c.name.clone()).collect(), selected: self.cl.context.clone() },
-                Node::Select { id: "namespace".into(), label: "Namespace".into(), options: namespaces, selected: self.cl.namespace.clone() },
+                Node::Select { id: "context".into(), label: "Context".into(), options: self.cl.contexts.iter().map(|c| c.name.clone()).collect(), selected: self.cl.context.clone(), colors: vec![], search: false, note: String::new(), actions: vec![] },
+                Node::Select { id: "namespace".into(), label: "Namespace".into(), options: namespaces, selected: self.cl.namespace.clone(), colors: vec![], search: false, note: String::new(), actions: vec![] },
                 Node::Nav { id: "nav".into(), groups: resources::nav(), selected: Some(self.cl.section.clone()) },
             ];
             if self.saved_profile().is_some() {
@@ -1386,39 +1395,117 @@ mod extension {
             parts
         }
 
-        /// The new-connection form: a kubeconfig file or a Rancher login.
-        fn form(&self, form: &NewForm) -> Vec<Node> {
-            let name = Field { name: "name".into(), label: "Name".into(), placeholder: "prod".into(), secret: false };
-            let mut parts = vec![
-                Node::text("New connection", TextStyle::Title),
-                Node::text("For a server, use its SSH profile instead: it is listed with the others once you allow Kubernetes in the profile.", TextStyle::Muted),
-                Node::Select { id: "kind".into(), label: "Type".into(), options: Kind::ALL.iter().map(|k| k.label().to_string()).collect(), selected: Some(form.kind.label().into()) },
+        /// The new-connection form, as a card: the kind as two tiles, then a
+        /// kubeconfig file or a Rancher login, in the panel at the right.
+        /// Escape or × leaves it.
+        fn form(&self, form: &NewForm) -> Node {
+            let name = Field { name: "name".into(), label: "Name".into(), placeholder: "prod".into(), ..Default::default() };
+            let tile = |kind: Kind, icon: &str, text: &str| {
+                let on = form.kind == kind;
+                boxed(
+                    Style {
+                        direction: Direction::Row,
+                        gap: 10.,
+                        padding_x: 12.,
+                        padding_y: 10.,
+                        grow: true,
+                        radius: 8.,
+                        border: Some(if on { Token::Accent } else { Token::Border }),
+                        background: on.then_some(Token::Selected),
+                        hover: (!on).then_some(Hover { background: Some(Token::SurfaceCard), text_color: None }),
+                        ..Default::default()
+                    },
+                    vec![
+                        Node::Icon { name: icon.into(), color: Some(if on { Token::Accent } else { Token::Muted }), size: Some(18.) },
+                        boxed(Style { gap: 2., grow: true, ..Default::default() }, vec![label(kind.label(), Style { bold: true, text_size: Some(TextSize::Sm), ..Default::default() }), muted(text)]),
+                    ],
+                )
+                .clicked("kind", kind.label())
+            };
+            let mut body = vec![
+                boxed(
+                    Style { direction: Direction::Row, gap: 12., justify: Some(Place::Between), align: Some(Place::Start), ..Default::default() },
+                    vec![
+                        boxed(
+                            Style { gap: 4., grow: true, ..Default::default() },
+                            vec![
+                                label("New connection", Style { bold: true, text_size: Some(TextSize::Base), ..Default::default() }),
+                                muted("A cluster you reach with a kubeconfig file or a Rancher login."),
+                            ],
+                        ),
+                        boxed(Style { padding_x: 4., padding_y: 4., radius: 6., hover: Some(Hover { background: Some(Token::SurfaceCard), text_color: None }), ..Default::default() }, vec![Node::Icon { name: "close".into(), color: Some(Token::Muted), size: Some(16.) }])
+                            .clicked("cancel", "")
+                            .tipped("Cancel"),
+                    ],
+                ),
+                boxed(
+                    Style { gap: 6., ..Default::default() },
+                    vec![
+                        heading("Type"),
+                        boxed(Style { direction: Direction::Row, gap: 8., ..Default::default() }, vec![tile(Kind::File, "description", "A file on this computer"), tile(Kind::Rancher, "cloud", "A Rancher user's login")]),
+                    ],
+                ),
             ];
             match form.kind {
                 Kind::File => {
-                    parts.push(Node::text("A kubeconfig file on this computer. Portix keeps where it is, not a copy.", TextStyle::Muted));
-                    parts.push(Node::row(vec![
-                        Node::File { id: "pick-file".into(), label: "Choose file…".into() },
-                        Node::text(form.file.as_deref().map_or("No file chosen".to_owned(), |f| files::short(f).to_owned()), TextStyle::Mono),
-                    ]));
-                    parts.push(Node::Form { id: "new-file".into(), fields: vec![name], submit: "Save".into() });
+                    let chosen = form.file.as_deref().map(files::short);
+                    let picker = boxed(
+                        Style {
+                            direction: Direction::Row,
+                            gap: 12.,
+                            padding_x: 12.,
+                            padding_y: 12.,
+                            align: Some(Place::Center),
+                            radius: 8.,
+                            border: Some(Token::Border),
+                            hover: Some(Hover { background: Some(Token::SurfaceCard), text_color: None }),
+                            ..Default::default()
+                        },
+                        vec![
+                            Node::Icon { name: "description".into(), color: Some(if chosen.is_some() { Token::Accent } else { Token::Muted }), size: Some(20.) },
+                            boxed(
+                                Style { gap: 2., grow: true, ..Default::default() },
+                                vec![
+                                    label(chosen.unwrap_or("Choose a kubeconfig file"), Style { bold: chosen.is_some(), text_size: Some(TextSize::Sm), ..Default::default() }),
+                                    muted("Portix keeps where it is, not a copy."),
+                                ],
+                            ),
+                            label(if chosen.is_some() { "Change" } else { "Browse\u{2026}" }, Style { text_color: Some(Token::Accent), text_size: Some(TextSize::Sm), ..Default::default() }),
+                        ],
+                    )
+                    .clicked("pick-file", "")
+                    .picking();
+                    body.push(boxed(Style { gap: 6., ..Default::default() }, vec![heading("Kubeconfig"), picker]));
+                    body.push(Node::Form { id: "new-file".into(), fields: vec![name], submit: "Save".into(), inline: false, change: None });
                 }
                 Kind::Rancher => {
-                    parts.push(Node::text("A local Rancher user. The password is sent to Rancher once and not kept; the token Rancher returns is kept on this computer, readable by you only, until you remove the connection.", TextStyle::Muted));
-                    parts.push(Node::Form {
+                    body.push(muted("The password is sent to Rancher once and not kept; the token Rancher returns is kept on this computer, readable by you only, until you remove the connection."));
+                    body.push(Node::Form {
                         id: "new-rancher".into(),
                         fields: vec![
                             name,
-                            Field { name: "url".into(), label: "Rancher address".into(), placeholder: "https://rancher.example.com".into(), secret: false },
-                            Field { name: "user".into(), label: "Username".into(), placeholder: String::new(), secret: false },
-                            Field { name: "password".into(), label: "Password".into(), placeholder: String::new(), secret: true },
+                            Field { name: "url".into(), label: "Rancher address".into(), placeholder: "https://rancher.example.com".into(), ..Default::default() },
+                            Field { name: "user".into(), label: "Username".into(), ..Default::default() },
+                            Field { name: "password".into(), label: "Password".into(), secret: true, ..Default::default() },
                         ],
                         submit: "Save".into(),
+                        inline: false,
+                        change: None,
                     });
                 }
             }
-            parts.push(Node::Button { id: "cancel".into(), label: "Cancel".into(), primary: false });
-            parts
+            // Why Save did not work, under it.
+            self.notice(&mut body);
+            Node::Box {
+                style: Style { full_width: true, padding_x: 4., padding_y: 4., gap: 20., ..Default::default() },
+                children: body,
+                click: None,
+                value: String::new(),
+                copy: None,
+                tip: None,
+                keys: vec![Key { keys: "escape".into(), event: "cancel".into() }],
+                pick: None,
+            }
         }
 
         /// The right side: the section open.
@@ -1426,7 +1513,7 @@ mod extension {
             let mut parts = Vec::new();
             if self.expired() {
                 parts.push(Node::Empty { title: "The Rancher login has expired".into(), text: "Type the password again to get a new token.".into() });
-                parts.push(Node::Form { id: "relogin".into(), fields: vec![Field { name: "password".into(), label: "Password".into(), placeholder: String::new(), secret: true }], submit: "Log in again".into() });
+                parts.push(Node::Form { id: "relogin".into(), fields: vec![Field { name: "password".into(), label: "Password".into(), placeholder: String::new(), secret: true, ..Default::default() }], submit: "Log in again".into(), inline: false, change: None });
             }
             match self.cl.section.as_str() {
                 OVERVIEW => self.overview_view(&mut parts),
@@ -1535,7 +1622,7 @@ mod extension {
                 tabs.push(("storage", format!("Storage ({})", d.claims.len())));
             }
             tabs.extend([("conditions", "Conditions".to_owned()), ("yaml", "YAML".to_owned())]);
-            parts.push(Node::Tabs { id: "detail-tabs".into(), tabs: tabs.iter().map(|(id, label)| Tab { id: id.to_string(), label: label.clone() }).collect(), selected: Some(open.tab.clone()), closable: false, add: None });
+            parts.push(Node::Tabs { id: "detail-tabs".into(), tabs: tabs.iter().map(|(id, label)| Tab { id: id.to_string(), label: label.clone(), ..Default::default() }).collect(), selected: Some(open.tab.clone()), closable: false, add: None, menu: vec![], find: false, closed: vec![], dirty: vec![] });
             // Details to read and copy: text wraps, a click copies a cell.
             let copy_table = |id: &str, columns: &[&str], rows: Vec<Row>| Node::Table { id: id.into(), columns: columns.iter().map(|c| c.to_string()).collect(), rows, selected: None, search: None, checked: None, copy: true };
             let hint = |text: &str| Node::text(text, TextStyle::Muted);
@@ -1650,10 +1737,14 @@ mod extension {
             let Some(tab) = self.tab() else { return };
             parts.push(Node::Tabs {
                 id: "tabs".into(),
-                tabs: self.cl.tabs.iter().map(|t| Tab { id: t.id.to_string(), label: t.label() }).collect(),
+                tabs: self.cl.tabs.iter().map(|t| Tab { id: t.id.to_string(), label: t.label(), ..Default::default() }).collect(),
                 selected: Some(tab.id.to_string()),
                 closable: true,
                 add: Some("New tab".into()),
+                menu: vec![],
+                find: false,
+                closed: vec![],
+                dirty: vec![],
             });
             let pod = tab.pod.as_ref().and_then(|n| self.cl.pods.iter().find(|p| &p.name == n && p.namespace == tab.namespace));
             match (&tab.pod, pod) {
@@ -1670,10 +1761,10 @@ mod extension {
             }
             let mut pods = vec![ALL_PODS.to_owned()];
             pods.extend(self.cl.pods.iter().filter(|p| p.namespace == tab.namespace).map(|p| p.name.clone()));
-            let mut controls = vec![Node::Select { id: "log-namespace".into(), label: "Namespace".into(), options: self.cl.namespaces.clone(), selected: Some(tab.namespace.clone()) }];
-            controls.push(Node::Select { id: "pod".into(), label: "Pod".into(), options: pods, selected: Some(tab.pod.clone().unwrap_or_else(|| ALL_PODS.into())) });
+            let mut controls = vec![Node::Select { id: "log-namespace".into(), label: "Namespace".into(), options: self.cl.namespaces.clone(), selected: Some(tab.namespace.clone()), colors: vec![], search: false, note: String::new(), actions: vec![] }];
+            controls.push(Node::Select { id: "pod".into(), label: "Pod".into(), options: pods, selected: Some(tab.pod.clone().unwrap_or_else(|| ALL_PODS.into())), colors: vec![], search: false, note: String::new(), actions: vec![] });
             if tab.pod.is_some() {
-                controls.push(Node::Select { id: "container".into(), label: "Container".into(), options: tab.containers.clone(), selected: tab.container.clone() });
+                controls.push(Node::Select { id: "container".into(), label: "Container".into(), options: tab.containers.clone(), selected: tab.container.clone(), colors: vec![], search: false, note: String::new(), actions: vec![] });
             }
             let range = tab.window == logs::ABSOLUTE;
             controls.push(Node::TimeRange {
@@ -1713,7 +1804,7 @@ mod extension {
             } else if let Some(steps) = &self.cl.steps {
                 self.failed(steps)
             } else {
-                Node::Split { side: self.side(), main: self.main() }
+                Node::Split { side: self.side(), main: self.main(), toggle: None, icon: None }
             };
             if self.tiles.is_empty() {
                 return screen;
@@ -1834,7 +1925,9 @@ mod extension {
                         }
                     }
                     "new" => s.form = Some(NewForm { kind: Kind::File, file: None }),
+                    // Dragging the panel shut leaves the form, as × does.
                     "cancel" => s.form = None,
+                    "new-panel" if value == "shut" => s.form = None,
                     "kind" => {
                         if let (Some(f), Some(k)) = (&mut s.form, Kind::from_label(&value)) {
                             f.kind = k;

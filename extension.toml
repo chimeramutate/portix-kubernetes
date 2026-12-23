@@ -3,7 +3,8 @@ name = "Kubernetes"
 version = "0.1.12"
 schema_version = 1
 # A page that refreshes itself while a rollout goes on needs Portix 0.1.9.
-min_portix = "0.1.9"
+# The new-connection card is drawn with primitive nodes from Portix 0.1.26.
+min_portix = "0.1.26"
 authors = ["Portix"]
 description = "Browse your clusters: nodes, workloads, network, config, storage, events, and pod logs. From your kubeconfig, kubeconfig files, the SSH servers you allow in their Portix profile, or a Rancher login. It reads your clusters, and changes only what you confirm: redeploying a deployment or statefulset, or changing its number of pods."
 repository = "https://github.com/chimeramutate/portix-kubernetes"
